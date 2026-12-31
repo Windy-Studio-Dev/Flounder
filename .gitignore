@@ -1,0 +1,17 @@
+# Build outputs / synced source trees (never commit)
+out/
+artifacts/
+*.img
+*.zip
+*.tar.gz
+*.tar.xz
+
+# Local AOSP checkout leftovers
+.repo/
+vendor/digitalis/
+
+# Editor / OS noise
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

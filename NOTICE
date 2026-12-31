@@ -1,0 +1,18 @@
+# Third-party notices
+
+This repository is a device tree and build tooling for AOSP-derived virtual
+devices. It contains no third-party binary blobs.
+
+## Upstream projects
+
+| Component | Upstream | License | Notes |
+| --- | --- | --- | --- |
+| Cuttlefish device tree | AOSP `device/google/cuttlefish` | Apache-2.0 | Flounder inherits `aosp_cf_x86_64_phone`; all Cuttlefish makefiles come from the AOSP tree at build time, not committed here. |
+| AOSP build system | AOSP | Apache-2.0 | `repo sync` pulls the AOSP source at the branch given in `scripts/sync.sh`. |
+| DigitalisX64 translation layer | <https://github.com/DigitalisX64> | Apache-2.0 | Open ARM64 -> x86_64 translator based on the AOSP Berberis framework. Used as a **binary-only prebuilt bundle** downloaded at build time (`scripts/fetch-digitalis.sh`), and its own `LICENSE` is included in that bundle. |
+
+## Deliberately excluded
+
+- Google Mobile Services / Play (not used; the product is an AOSP device)
+- Intel Houdini, Google `libndk_translation` (closed translation stacks; replaced by Digitalis)
+- Any vendor proprietary blobs or prebuilt device images committed to this repo
