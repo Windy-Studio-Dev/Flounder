@@ -8,7 +8,40 @@ AOSP 17 源码树约 200–300 GB，加上 `out/` 需要更多空间；请在**�
 - 磁盘：源码 + `out/` ≥ 600 GB
 - 内存 ≥ 32 GB，核数越多越快
 - 工具：`git`、`repo`（`https://gerrit.googlesource.com/git-repo`）、JDK（AOSP 17 推荐 JDK 21）
+- Debian/Ubuntu 构建依赖（AOSP 官方清单）：`gperf`、`pkg-config`、`file`、`zstd`、`libxml2-utils`、
+  `xsltproc`、`fontconfig`、`libx11-dev`、`libreadline-dev`、`libgl1-mesa-dev`、`gcc-multilib`、
+  `g++-multilib`、`lib32z1-dev`、`libc6-dev-i386`、`lib32ncurses-dev`、`x11proto-core-dev`、
+  `lz4`、`cpio`、`kmod`、`bc`、`bison`、`flex`、`rsync`、`unzip`、`zip`、`curl`、`libssl-dev`、
+  `libelf-dev`、`libncurses-dev`、`zlib1g-dev`、`build-essential`、`python3`。
+  **注意**：Ubuntu 26.04+ / Debian 13 没有 `liblz4-tool` 这个包名，批量 `apt-get install` 会整批失败，
+  需逐个安装或去掉该包名（用 `lz4` 代替）。
 - 网络：能访问 `android.googlesource.com`；不通时用 GitHub 镜像（见下）
+
+## 编译前排查（先跑一遍，省得编到一半失败）
+
+`./scripts/preflight.sh` 会在几秒内检查下面这些之前踩过的坑，任何一项不过就先修再编。
+
+1. **apt 依赖整批失败**：`liblz4-tool` 在新发行版不存在，会让一条 `apt-get install` 全部失败；
+   改逐个装，`scripts/preflight.sh` 会列出缺失的包。
+2. **`ulimit -n` 太小**：默认 1024 时 soong/ninja 会报 `too many open files`；建议
+   `ulimit -n 65536`（`preflight.sh` 会提示）。
+3. **JVM 内存**：`java -Xmx` 默认上限过大可能 OOM；可用 `ANDROID_JAVA_TOOLCHAIN_MEM_OPTIONS` 控制，
+   或在内存紧张时设 `-Xmx4g`。
+4. **并行度**：48 核 / 47 GB 建议 `m -j24`～`-j32`（每个 clang 进程约 1 GB，`-j48` 易 OOM）；
+   `JOBS` 环境变量可覆盖 `scripts/build.sh` 的并行度。
+5. **`repo sync` 被 429 限流**：`android.googlesource.com` 会返回 429 / TLS 断流，repo 会自动重试；
+   若反复失败可降 `-j4` 或改用镜像（见下）。
+6. **AOSP 17 源码依赖完整性**：Digitalis 的 `enable_arm64_to_x86_64.mk` 需要
+   `frameworks/libs/native_bridge_support`（AOSP 默认 manifest 已含）；设备树里
+   `device/google/cuttlefish` 不能裁剪，否则 soong 会报模块依赖缺失。
+7. **Digitalis 源码 vs 预编译**：设备树末尾继承的是**源码** `enable_arm64_to_x86_64.mk`；
+   若树里 `frameworks/libs/binary_translation` 还是 AOSP 原版（没被 local manifest 替换），
+   会出现属性/模块缺失。`preflight.sh` 会检查它是 Digitalis。
+8. **Teto 补丁**：`patches/teto/01-*` 已适配 Digitalis android17；02–06 是 Teto 原版，未移植前
+   `sync.sh` 会 `[skip]`，不影响编译。
+9. **soong 路径限制**：模块只能读自己目录内的文件；新增预编译文件要放在对应 `Android.bp` 同级或
+   子目录，不要 `../`。
+10. **磁盘**：源码 + `out/` 需 ≥ 600 GB；`out/` 本身 60–100 GB。
 
 ## 步骤
 
@@ -17,6 +50,7 @@ git clone https://github.com/Windy-Studio-Dev/Flounder.git
 cd Flounder
 
 ./scripts/sync.sh                  # repo init android17-release + local manifest + repo sync
+./scripts/preflight.sh             # 编译前检查（可选但强烈建议）
 ./scripts/build.sh                 # lunch flounder_x86_64-trunk_staging-userdebug; m
 ```
 
@@ -52,3 +86,6 @@ AOSP_MANIFEST=https://github.com/<mirror>/platform/manifest AOSP_BRANCH=android1
 - AOSP 17 的 `repo` 需要较新的 git-repo；老 repo 脚本会报分支/提交错误。
 - Cuttlefish 的 `kernel.mk` 决定用预编译内核还是源码内核；第一次构建建议先试预编译，快。
 - 如果 `m` 失败在 ART/bionic，通常是 JDK 版本或 `Soong` 缓存问题：清理 `out/soong` 后重跑。
+- `ulimit -n` 默认 1024 会让 soong/ninja 报 `too many open files`，先 `ulimit -n 65536`。
+- 并行度太高会 OOM（`signal: killed`），用 `JOBS=24 ./scripts/build.sh` 降下来。
+- `android.googlesource.com` 的 429 限流是偶发的，repo 会自动重试；持续失败再降并发或换镜像。
