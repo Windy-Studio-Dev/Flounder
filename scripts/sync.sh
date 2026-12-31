@@ -37,3 +37,28 @@ echo "== repo sync -j$JOBS"
 repo sync -c -j"$JOBS" --no-tags --no-clone-bundle
 
 echo "== done. device tree is at $SRC/device/windy/flounder"
+
+# ---------------------------------------------------------------------------
+# Teto patches on top of Digitalis (frameworks/libs/binary_translation).
+#
+# The patches in patches/teto/ are carried as a patch series rather than a
+# forked branch; each one is applied only if not already present (checked with
+# `git apply --reverse --check`), so re-running sync.sh is safe. A patch that
+# fails to apply is reported and skipped, never forced.
+# ---------------------------------------------------------------------------
+PATCH_DIR="$ROOT/patches/teto"
+if [ -d "$PATCH_DIR" ] && [ -d "$SRC/frameworks/libs/binary_translation/.git" ]; then
+  echo "== applying Teto patches from $PATCH_DIR"
+  for p in "$PATCH_DIR"/*.patch; do
+    [ -f "$p" ] || continue
+    name="$(basename "$p")"
+    if git -C "$SRC/frameworks/libs/binary_translation" apply --reverse --check "$p" >/dev/null 2>&1; then
+      echo "   already applied: $name"
+    elif git -C "$SRC/frameworks/libs/binary_translation" apply --check "$p" >/dev/null 2>&1; then
+      git -C "$SRC/frameworks/libs/binary_translation" apply "$p"
+      echo "   applied: $name"
+    else
+      echo "   [skip] $name does not apply cleanly (manual port needed)"
+    fi
+  done
+fi

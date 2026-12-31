@@ -9,7 +9,8 @@
 
 - 基线：AOSP 17（`android17-release`）的 Cuttlefish x86_64 phone 产品
 - 设备：Cuttlefish vsoc x86_64（crosvm / WHPX 宿主，EasyDroid 的下一版 guest）
-- ARM64 → x86_64 转译：**[DigitalisX64](https://github.com/DigitalisX64)**（基于 AOSP Berberis 的开源实现）
+- ARM64 → x86_64 转译：**[DigitalisX64](https://github.com/DigitalisX64)**（基于 AOSP Berberis 的开源实现，
+  从源码构建，叠加 `patches/teto/` 中的 Teto 补丁）
 - 许可证：Apache-2.0（见 [LICENSE](LICENSE)）
 
 > **状态：脚手架阶段。** 设备树与脚本已经写好，但**还没有在真正的 AOSP 17 源码树里跑过构建**。
@@ -38,7 +39,8 @@ Flounder/
 │   ├── BoardConfig.mk              # 继承 device/google/cuttlefish/vsoc_x86_64/BoardConfig.mk
 │   ├── flounder_x86_64.mk          # 产品：继承 Cuttlefish x86_64 phone，覆盖品牌名
 │   └── README.md
-├── local_manifests/flounder.xml    # repo local manifest：Flounder + Digitalis 项目
+├── local_manifests/flounder.xml    # repo local manifest：Flounder + Digitalis 源码项目
+├── patches/teto/                   # Teto 补丁（叠加在 Digitalis 源码上）
 ├── scripts/sync.sh                 # repo init + sync（AOSP 17 + local manifest）
 ├── scripts/build.sh                # lunch flounder_x86_64 + m
 ├── scripts/fetch-artifacts.sh      # 经 GitHub Releases 取产物/预编译（中转）

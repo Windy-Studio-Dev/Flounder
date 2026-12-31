@@ -1,0 +1,862 @@
+From 558c400f5e25662dd90d2be7de64fbc158dff4bc Mon Sep 17 00:00:00 2001
+From: Doctor Logix <doctor.logix@gmail.com>
+Date: Wed, 9 Sep 2026 23:17:41 +0200
+Subject: [PATCH] Support ARM64 breakpoint siginfo and materialized ptrace
+ regsets
+
+Report architectural BRK metadata at the kernel boundary and preserve user-sent SIGTRAP payloads. Forward compatible ptrace queries and transfer real ARM64 GPR/NZCV state only at verified BRK slow-path stops, retaining kernel ownership and pointer checks. Use full-width raw syscall arguments on Bionic and correct the ARM64 test-state architecture tag. Add seven signal, ptrace, and resume regressions.
+---
+ guest_os_primitives/Android.bp                |   4 +
+ .../arm64/breakpoint_ptrace_test.cc           | 395 ++++++++++++++++++
+ guest_os_primitives/guest_signal_handling.cc  |   9 +-
+ guest_state/Android.bp                        |   6 +
+ kernel_api/Android.bp                         |   3 +
+ kernel_api/arm64/ptrace_regset.cc             | 228 ++++++++++
+ kernel_api/arm64/ptrace_regset.h              |  12 +
+ kernel_api/arm64/syscall_emulation_arch.cc    |  31 +-
+ runtime_primitives/interpret_helpers_arm64.cc |  23 +-
+ 9 files changed, 693 insertions(+), 18 deletions(-)
+ create mode 100644 guest_os_primitives/arm64/breakpoint_ptrace_test.cc
+ create mode 100644 kernel_api/arm64/ptrace_regset.cc
+ create mode 100644 kernel_api/arm64/ptrace_regset.h
+
+diff --git a/guest_os_primitives/Android.bp b/guest_os_primitives/Android.bp
+index f8741471..7805236e 100644
+--- a/guest_os_primitives/Android.bp
++++ b/guest_os_primitives/Android.bp
+@@ -251,6 +251,7 @@ cc_test_library {
+     defaults: ["berberis_test_library_defaults_64"],
+     srcs: [
+         "arm64/guest_signal_action_dual_abi_test.cc",
++        "arm64/breakpoint_ptrace_test.cc",
+         "arm64/ucontext_layout_test.cc",
+     ],
+     local_include_dirs: [
+@@ -271,6 +272,9 @@ cc_test_library {
+         "libberberis_guest_os_primitives_arm64_headers",
+         "libberberis_guest_state_headers",
+         "libberberis_guest_state_arm64_headers",
++        "libberberis_kernel_api_headers",
++        "libberberis_runtime_headers",
++        "libberberis_runtime_primitives_headers",
+     ],
+ }
+ // endregion
+diff --git a/guest_os_primitives/arm64/breakpoint_ptrace_test.cc b/guest_os_primitives/arm64/breakpoint_ptrace_test.cc
+new file mode 100644
+index 00000000..7bea5dac
+--- /dev/null
++++ b/guest_os_primitives/arm64/breakpoint_ptrace_test.cc
+@@ -0,0 +1,395 @@
++// Copyright 2026 The Droidloom Authors
++// SPDX-License-Identifier: Apache-2.0
++
++#include "gtest/gtest.h"
++
++#include <signal.h>
++#include <elf.h>
++#include <sys/mman.h>
++#include <sys/ptrace.h>
++#include <sys/syscall.h>
++#include <sys/uio.h>
++#include <sys/user.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <cstdint>
++
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/guest_os_primitives/guest_map_shadow.h"
++#include "berberis/guest_os_primitives/guest_signal.h"
++#include "berberis/guest_os_primitives/guest_signal_arch.h"
++#include "berberis/guest_os_primitives/guest_thread_manager.h"
++#include "berberis/kernel_api/sys_ptrace_emulation.h"
++#include "berberis/runtime/berberis.h"
++#include "berberis/runtime/execute_guest.h"
++#include "berberis/runtime_primitives/interpret_helpers.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++namespace {
++
++constexpr uint32_t kBrk = 0xd4200020;  // brk #1
++siginfo_t g_received;
++
++void CaptureSignal(int, siginfo_t* info, void*) { g_received = *info; }
++
++class ScopedAction {
++ public:
++  ScopedAction() {
++    struct sigaction action {};
++    action.sa_sigaction = CaptureSignal;
++    action.sa_flags = SA_SIGINFO;
++    sigemptyset(&action.sa_mask);
++    installed_ = sigaction(SIGTRAP, &action, &saved_) == 0;
++  }
++  ~ScopedAction() { if (installed_) sigaction(SIGTRAP, &saved_, nullptr); }
++  bool installed() const { return installed_; }
++ private:
++  bool installed_ = false;
++  struct sigaction saved_ {};
++};
++
++// Kill/reap only the child created by this test, including on fatal assertions.
++class ScopedChild {
++ public:
++  explicit ScopedChild(pid_t pid) : pid_(pid) {}
++  ~ScopedChild() {
++    if (pid_ > 0) {
++      kill(pid_, SIGKILL);
++      // TRACEEXIT can leave an already-dying child in a ptrace stop. Release
++      // that stop as well; SIGKILL alone need not complete its exit.
++      ptrace(PTRACE_CONT, pid_, nullptr, nullptr);
++      int status;
++      while (true) {
++        pid_t result = waitpid(pid_, &status, 0);
++        if (result < 0 && errno == EINTR) continue;
++        if (result < 0 || WIFEXITED(status) || WIFSIGNALED(status)) break;
++        ptrace(PTRACE_CONT, pid_, nullptr, reinterpret_cast<void*>(SIGKILL));
++      }
++    }
++  }
++  void Reaped() { pid_ = -1; }
++ private:
++  pid_t pid_;
++};
++
++TEST(Arm64BreakpointPtrace, BreakpointHasArchitecturalSiginfo) {
++  ScopedAction restore;
++  ASSERT_TRUE(restore.installed());
++  g_received = {};
++  BreakpointInsn(ToGuestAddr(&kBrk));
++  EXPECT_EQ(g_received.si_signo, SIGTRAP);
++  EXPECT_EQ(g_received.si_code, TRAP_BRKPT);
++  EXPECT_EQ(g_received.si_errno, 0);
++  EXPECT_EQ(g_received.si_addr, &kBrk);
++}
++
++TEST(Arm64BreakpointPtrace, SoftwareSignalStaysSoftwareSignal) {
++  ScopedAction restore;
++  ASSERT_TRUE(restore.installed());
++  g_received = {};
++  ASSERT_EQ(raise(SIGTRAP), 0);
++  EXPECT_EQ(g_received.si_signo, SIGTRAP);
++  EXPECT_LE(g_received.si_code, 0);
++  EXPECT_EQ(g_received.si_pid, getpid());
++  EXPECT_EQ(g_received.si_uid, getuid());
++}
++
++TEST(Arm64BreakpointPtrace, TracerSeesBreakpointAndExitEvent) {
++  pid_t child = fork();
++  ASSERT_GE(child, 0);
++  if (child == 0) {
++    alarm(10);
++    if (PtraceForGuest(PTRACE_TRACEME, 0, nullptr, nullptr) != 0) _exit(90);
++    raise(SIGSTOP);
++    BreakpointInsn(ToGuestAddr(&kBrk));
++    _exit(23);
++  }
++  ScopedChild cleanup(child);
++  int status;
++  ASSERT_EQ(waitpid(child, &status, 0), child);
++  ASSERT_TRUE(WIFSTOPPED(status)) << status;
++  ASSERT_EQ(WSTOPSIG(status), SIGSTOP);
++
++  siginfo_t info {};
++  ASSERT_EQ(PtraceForGuest(PTRACE_GETSIGINFO, child, nullptr, &info), 0) << errno;
++  EXPECT_EQ(info.si_signo, SIGSTOP);
++  EXPECT_LE(info.si_code, 0);
++  EXPECT_EQ(info.si_pid, child);
++
++  ASSERT_EQ(PtraceForGuest(PTRACE_SETOPTIONS, child, nullptr,
++                          reinterpret_cast<void*>(PTRACE_O_TRACEEXIT)), 0);
++  ASSERT_EQ(PtraceForGuest(PTRACE_CONT, child, nullptr, nullptr), 0);
++  ASSERT_EQ(waitpid(child, &status, 0), child);
++  ASSERT_TRUE(WIFSTOPPED(status));
++  ASSERT_EQ(WSTOPSIG(status), SIGTRAP);
++  ASSERT_EQ(PtraceForGuest(PTRACE_GETSIGINFO, child, nullptr, &info), 0) << errno;
++  EXPECT_EQ(info.si_code, TRAP_BRKPT);
++  EXPECT_EQ(info.si_addr, &kBrk);
++
++  // Suppress the trap and inspect the real kernel exit-event payload.
++  ASSERT_EQ(PtraceForGuest(PTRACE_CONT, child, nullptr, nullptr), 0);
++  ASSERT_EQ(waitpid(child, &status, 0), child);
++  ASSERT_TRUE(WIFSTOPPED(status));
++  ASSERT_EQ(static_cast<unsigned>(status) >> 16, PTRACE_EVENT_EXIT);
++  unsigned long event = 0;
++  ASSERT_EQ(PtraceForGuest(PTRACE_GETEVENTMSG, child, nullptr, &event), 0) << errno;
++  EXPECT_EQ(event, 23UL << 8);
++  ASSERT_EQ(PtraceForGuest(PTRACE_CONT, child, nullptr, nullptr), 0);
++  ASSERT_EQ(waitpid(child, &status, 0), child);
++  ASSERT_TRUE(WIFEXITED(status));
++  cleanup.Reaped();
++  EXPECT_EQ(WEXITSTATUS(status), 23);
++}
++
++TEST(Arm64BreakpointPtrace, QueryErrorsComeFromKernel) {
++  for (int request : {PTRACE_GETSIGINFO, PTRACE_GETEVENTMSG, PTRACE_GETREGSET,
++                      PTRACE_SETREGSET}) {
++    errno = 0;
++    EXPECT_EQ(PtraceForGuest(request, 0, nullptr, nullptr), -1);
++    EXPECT_EQ(errno, ESRCH);
++  }
++}
++
++// Execute real ARM64 instructions through the runtime, with a real ARM64
++// handler. It copies the first 32 siginfo bytes and the saved PC, then advances
++// that PC past BRK. The literal ABI offset 440 is Linux ARM64 ucontext.pc.
++void RunGuestSignal(bool software) {
++  alarm(10);
++  InitBerberis();
++  alignas(16) uint8_t stack[65536];
++  alignas(16) uint64_t received[5] {};
++  const uint32_t code[] = {0xd4200020, 0x14000001}; // brk #1; b stop
++  const uint32_t handler[] = {
++      0xa9401023, // ldp x3,x4,[x1]
++      0xa9001263, // stp x3,x4,[x19]
++      0xa9411023, // ldp x3,x4,[x1,#16]
++      0xa9011263, // stp x3,x4,[x19,#16]
++      0xf940dc43, // ldr x3,[x2,#440]
++      0xf9001263, // str x3,[x19,#32]
++      0x91001063, // add x3,x3,#4
++      0xf900dc43, // str x3,[x2,#440]
++      0xd65f03c0, // ret
++  };
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(code), sizeof(code));
++  shadow->SetExecutable(ToGuestAddr(handler), sizeof(handler));
++  Guest_sigaction action {};
++  action.guest_sa_sigaction = ToGuestAddr(handler);
++  action.sa_flags = SA_SIGINFO;
++  int error = 0;
++  ASSERT_TRUE(SetGuestSignalHandler(SIGTRAP, &action, nullptr, &error));
++  GuestThread* thread = GetCurrentGuestThread();
++  auto& cpu = thread->state()->cpu;
++  cpu.sp = ToGuestAddr(stack + sizeof(stack));
++  cpu.x[19] = ToGuestAddr(received);
++  cpu.insn_addr = ToGuestAddr(code);
++  if (software) {
++    siginfo_t info {};
++    info.si_signo = SIGTRAP;
++    info.si_code = SI_QUEUE;
++    info.si_pid = getpid();
++    info.si_uid = getuid();
++    info.si_value.sival_ptr = reinterpret_cast<void*>(0x123456789abcdef0ULL);
++    thread->TestAndEnablePendingSignals();
++    thread->SetSignalFromHost(info);
++    thread->ProcessAndDisablePendingSignals();
++    EXPECT_EQ(memcmp(received, &info, 32), 0);
++  } else {
++    GuestAddr stop = ToGuestAddr(code + 2);
++    TranslationCache::GetInstance()->SetStop(stop);
++    ExecuteGuest(thread->state());
++    siginfo_t info {};
++    memcpy(&info, received, 32);
++    EXPECT_EQ(info.si_code, TRAP_BRKPT);
++    EXPECT_EQ(info.si_addr, code);
++    EXPECT_EQ(received[4], ToGuestAddr(code));
++    EXPECT_EQ(cpu.insn_addr, stop);
++  }
++}
++
++TEST(Arm64BreakpointPtrace, GuestHandlerCanResumeAfterBrk) {
++  EXPECT_EXIT({ RunGuestSignal(false); _exit(testing::Test::HasFailure() ? 1 : 0); },
++              testing::ExitedWithCode(0), "");
++}
++
++TEST(Arm64BreakpointPtrace, GuestSoftwareTrapPreservesSenderAndValue) {
++  EXPECT_EXIT({ RunGuestSignal(true); _exit(testing::Test::HasFailure() ? 1 : 0); },
++              testing::ExitedWithCode(0), "");
++}
++
++struct Arm64UserRegs {
++  uint64_t x[31];
++  uint64_t sp;
++  uint64_t pc;
++  uint64_t pstate;
++};
++static_assert(sizeof(Arm64UserRegs) == 272);
++
++// This fixture runs real ARM64 code in its own child. Glibc has no Android
++// native-bridge TLS slot: the parent saves/publishes/restores that one word
++// exclusively while the child is stopped. No host TLS state is changed while
++// executing, and no production discovery/test hook is introduced.
++void RunGuestRegset() {
++  struct PublishedState { uintptr_t header; uintptr_t state; uint64_t sp; } published {};
++  int pipefd[2];
++  ASSERT_EQ(pipe(pipefd), 0);
++  const uint32_t code[] = {
++      0xd4200020, // brk #1
++      0xd53b4201, // mrs x1,nzcv
++      0x91000400, // add x0,x0,#1
++      0x14000001, // b stop
++  };
++  pid_t child = fork();
++  ASSERT_GE(child, 0);
++  if (child == 0) {
++    close(pipefd[0]);
++    alarm(15);
++    InitBerberis();
++    alignas(16) uint8_t stack[65536];
++    GuestThread* thread = GetCurrentGuestThread();
++    auto& cpu = thread->state()->cpu;
++    for (unsigned i = 0; i < 31; ++i) cpu.x[i] = 0x100000000ULL + i;
++    cpu.sp = ToGuestAddr(stack + sizeof(stack));
++    cpu.insn_addr = ToGuestAddr(code);
++    cpu.flags = CPUState::kFlagNegative | CPUState::kFlagCarry;
++    cpu.cached_fpcr = 0x01000000;
++    cpu.v[5] = 0xabcdef0123456789ULL;
++    published.header = reinterpret_cast<uintptr_t>(GetThreadStateStorage(*thread->state()));
++    published.state = reinterpret_cast<uintptr_t>(thread->state());
++    published.sp = cpu.sp;
++    if (write(pipefd[1], &published, sizeof(published)) != sizeof(published)) _exit(90);
++    close(pipefd[1]);
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
++    TranslationCache::GetInstance()->SetStop(ToGuestAddr(code + 4));
++    if (PtraceForGuest(PTRACE_TRACEME, 0, nullptr, nullptr) != 0) _exit(91);
++    raise(SIGSTOP);
++    ExecuteGuest(thread->state());
++    if (cpu.x[0] != 41 || cpu.x[1] != 0x50000000 || cpu.x[28] != 0x76543210 ||
++        cpu.sp != published.sp || cpu.insn_addr != ToGuestAddr(code + 4) ||
++        cpu.flags != (CPUState::kFlagZero | CPUState::kFlagOverflow) ||
++        cpu.cached_fpcr != 0x01000000 || cpu.v[5] != 0xabcdef0123456789ULL) _exit(92);
++    _exit(0);
++  }
++  ScopedChild cleanup(child);
++  close(pipefd[1]);
++  ASSERT_EQ(read(pipefd[0], &published, sizeof(published)),
++            static_cast<ssize_t>(sizeof(published)));
++  close(pipefd[0]);
++  int status;
++  ASSERT_EQ(waitpid(child, &status, 0), child);
++  ASSERT_TRUE(WIFSTOPPED(status));
++  ASSERT_EQ(WSTOPSIG(status), SIGSTOP);
++  Arm64UserRegs regs {};
++  iovec iov {&regs, sizeof(regs)};
++  void* note = reinterpret_cast<void*>(NT_PRSTATUS);
++  // An asynchronous software stop must not expose stale guest registers.
++  EXPECT_EQ(PtraceForGuest(PTRACE_GETREGSET, child, note, &iov), -1);
++  EXPECT_EQ(errno, EIO);
++  ASSERT_EQ(PtraceForGuest(PTRACE_CONT, child, nullptr, nullptr), 0);
++  ASSERT_EQ(waitpid(child, &status, 0), child);
++  ASSERT_TRUE(WIFSTOPPED(status));
++  ASSERT_EQ(WSTOPSIG(status), SIGTRAP);
++
++  user_regs_struct host {};
++  ASSERT_EQ(ptrace(PTRACE_GETREGS, child, nullptr, &host), 0);
++  uintptr_t tls_slot = host.fs_base + 10 * sizeof(uintptr_t);
++  uintptr_t saved_slot;
++  ASSERT_EQ(syscall(__NR_ptrace, PTRACE_PEEKDATA, child, tls_slot, &saved_slot), 0);
++#if !defined(__BIONIC__)
++  ASSERT_EQ(syscall(__NR_ptrace, PTRACE_POKEDATA, child, tls_slot, published.header), 0);
++#else
++  ASSERT_EQ(saved_slot, published.header);
++#endif
++  ASSERT_EQ(PtraceForGuest(PTRACE_GETREGSET, child, note, &iov), 0) << errno;
++  EXPECT_EQ(iov.iov_len, 272U);
++  for (unsigned i = 0; i < 31; ++i) EXPECT_EQ(regs.x[i], 0x100000000ULL + i);
++  EXPECT_EQ(regs.sp, published.sp);
++  EXPECT_EQ(regs.pc, ToGuestAddr(code));
++  EXPECT_EQ(regs.pstate, 0xa0000000U);
++
++  // Linux's partial/oversized/zero-length iovec semantics and error paths.
++  uint64_t first_two[2] {0, 0xdeadbeef};
++  iovec partial {first_two, 8};
++  EXPECT_EQ(PtraceForGuest(PTRACE_GETREGSET, child, note, &partial), 0);
++  EXPECT_EQ(first_two[0], regs.x[0]);
++  EXPECT_EQ(first_two[1], 0xdeadbeefU);
++  partial = {nullptr, 0};
++  EXPECT_EQ(PtraceForGuest(PTRACE_GETREGSET, child, note, &partial), 0);
++  partial = {&regs, sizeof(regs) + 8};
++  EXPECT_EQ(PtraceForGuest(PTRACE_GETREGSET, child, note, &partial), 0);
++  EXPECT_EQ(partial.iov_len, sizeof(regs));
++  partial = {&regs, 7};
++  EXPECT_EQ(PtraceForGuest(PTRACE_GETREGSET, child, note, &partial), -1);
++  EXPECT_EQ(errno, EINVAL);
++  EXPECT_EQ(partial.iov_len, 7U);
++  for (int request : {PTRACE_GETREGSET, PTRACE_SETREGSET}) {
++    EXPECT_EQ(PtraceForGuest(request, child, note, reinterpret_cast<void*>(1)), -1);
++    EXPECT_EQ(errno, EFAULT);
++    partial = {reinterpret_cast<void*>(1), 8};
++    EXPECT_EQ(PtraceForGuest(request, child, note, &partial), -1);
++    EXPECT_EQ(errno, EFAULT);
++    EXPECT_EQ(partial.iov_len, 8U);
++    EXPECT_EQ(PtraceForGuest(request, child, reinterpret_cast<void*>(0x404), &iov), -1);
++    EXPECT_EQ(errno, EINVAL);
++  }
++  void* read_only = mmap(nullptr, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  ASSERT_NE(read_only, MAP_FAILED);
++  partial = {read_only, sizeof(regs)};
++  EXPECT_EQ(PtraceForGuest(PTRACE_GETREGSET, child, note, &partial), -1);
++  EXPECT_EQ(errno, EFAULT);
++  EXPECT_EQ(munmap(read_only, 4096), 0);
++
++  // Invalid published state must never be interpreted as guest registers.
++  uintptr_t signature;
++  ASSERT_EQ(syscall(__NR_ptrace, PTRACE_PEEKDATA, child, published.header, &signature), 0);
++  ASSERT_EQ(syscall(__NR_ptrace, PTRACE_POKEDATA, child, published.header, 0), 0);
++  EXPECT_EQ(PtraceForGuest(PTRACE_GETREGSET, child, note, &iov), -1);
++  EXPECT_EQ(errno, EIO);
++  ASSERT_EQ(syscall(__NR_ptrace, PTRACE_POKEDATA, child, published.header, signature), 0);
++
++  // Partial writes preserve all other registers; all-ones data is not errno.
++  uint64_t replacement = UINT64_MAX;
++  partial = {&replacement, sizeof(replacement)};
++  ASSERT_EQ(PtraceForGuest(PTRACE_SETREGSET, child, note, &partial), 0);
++  ASSERT_EQ(PtraceForGuest(PTRACE_GETREGSET, child, note, &iov), 0);
++  EXPECT_EQ(regs.x[0], UINT64_MAX);
++  EXPECT_EQ(regs.x[1], 0x100000001ULL);
++  // Refuse unrepresented PSTATE modes without writing any GPRs.
++  regs.x[0] = 999;
++  regs.pstate |= 1;
++  EXPECT_EQ(PtraceForGuest(PTRACE_SETREGSET, child, note, &iov), -1);
++  EXPECT_EQ(errno, EINVAL);
++  ASSERT_EQ(PtraceForGuest(PTRACE_GETREGSET, child, note, &iov), 0);
++  EXPECT_EQ(regs.x[0], UINT64_MAX);
++  EXPECT_EQ(regs.pstate, 0xa0000000U);
++
++  regs.x[0] = 40;
++  regs.x[28] = 0x76543210;
++  regs.pc += 4;
++  regs.pstate = 0x50000000;
++  ASSERT_EQ(PtraceForGuest(PTRACE_SETREGSET, child, note, &iov), 0) << errno;
++  Arm64UserRegs reread {};
++  iovec reread_iov {&reread, sizeof(reread)};
++  ASSERT_EQ(PtraceForGuest(PTRACE_GETREGSET, child, note, &reread_iov), 0);
++  EXPECT_EQ(memcmp(&regs, &reread, sizeof(regs)), 0);
++  // Restore Glibc's original TLS word before executing any host code.
++  ASSERT_EQ(syscall(__NR_ptrace, PTRACE_POKEDATA, child, tls_slot, saved_slot), 0);
++  ASSERT_EQ(PtraceForGuest(PTRACE_CONT, child, nullptr, nullptr), 0);
++  ASSERT_EQ(waitpid(child, &status, 0), child);
++  ASSERT_TRUE(WIFEXITED(status)) << status;
++  cleanup.Reaped();
++  EXPECT_EQ(WEXITSTATUS(status), 0);
++}
++
++TEST(Arm64BreakpointPtrace, GuestRegsetReadWriteAndResume) {
++  // Only the child initializes the runtime, so the test process needs no
++  // extra isolation and can report all assertions normally.
++  RunGuestRegset();
++}
++
++}  // namespace
++}  // namespace berberis
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index 85d87268..11784952 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -384,15 +384,14 @@ void GuestThread::SetSignalFromHost(const siginfo_t& host_info) {
+   *guest_info = host_info;
+   switch (host_info.si_signo) {
+     case SIGILL:
+-    // region digitalis - BRK raises a synchronous SIGTRAP; like SIGILL/SIGFPE
+-    // its faulting address is the current guest instruction (the BRK), which a
+-    // guest breakpoint/sanitizer handler reads to recover the BRK immediate.
+-    case SIGTRAP:
+-    // endregion
+     case SIGFPE: {
+       guest_info->si_addr = ToHostAddr<void>(GetInsnAddr(GetCPUState(*state_)));
+       break;
+     }
++    case SIGTRAP:
++      // BreakpointInsn already supplies the guest address. Preserve the union:
++      // user-sent traps carry si_pid/si_uid/si_value, and ptrace may change it.
++      break;
+     case SIGSYS: {
+       guest_info->si_syscall = ToGuestSyscallNumber(host_info.si_syscall);
+       break;
+diff --git a/guest_state/Android.bp b/guest_state/Android.bp
+index 89e8f13b..5fe92f4c 100644
+--- a/guest_state/Android.bp
++++ b/guest_state/Android.bp
+@@ -143,6 +143,12 @@ cc_test_library {
+         "berberis_guest_state_headers_defaults",
+     ],
+     srcs: ["arm64/get_cpu_state_test.cc"],
++    // These defaults otherwise label guest_state.cc's debug header RISCV64,
++    // despite compiling it with the ARM64 CPUState layout. Match production.
++    cflags: [
++        "-UNATIVE_BRIDGE_GUEST_ARCH_RISCV64",
++        "-DNATIVE_BRIDGE_GUEST_ARCH_ARM64",
++    ],
+     header_libs: ["libberberis_guest_state_arm64_headers"],
+     export_header_lib_headers: ["libberberis_guest_state_arm64_headers"],
+ }
+diff --git a/kernel_api/Android.bp b/kernel_api/Android.bp
+index 6490ceaa..9eb9196f 100644
+--- a/kernel_api/Android.bp
++++ b/kernel_api/Android.bp
+@@ -159,6 +159,7 @@ cc_library_static {
+         "sys_ptrace_emulation.cc",
+         "unistd_emulation.cc",
+         "arm64/epoll_emulation.cc",
++        "arm64/ptrace_regset.cc",
+         "arm64/syscall_emulation_arch.cc",
+         "arm64/syscall_emulation.cc",
+     ],
+@@ -169,7 +170,9 @@ cc_library_static {
+         "libberberis_instrument_headers",
+         "libberberis_kernel_api_headers",
+         "libberberis_runtime_primitives_headers",
++        "libnative_bridge_support_accessor_headers",
+     ],
++    include_dirs: ["bionic/libc/platform"],
+     export_header_lib_headers: ["libberberis_kernel_api_headers"],
+ }
+ 
+diff --git a/kernel_api/arm64/ptrace_regset.cc b/kernel_api/arm64/ptrace_regset.cc
+new file mode 100644
+index 00000000..6331815a
+--- /dev/null
++++ b/kernel_api/arm64/ptrace_regset.cc
+@@ -0,0 +1,228 @@
++// Copyright 2026 The Droidloom Authors
++// SPDX-License-Identifier: Apache-2.0
++
++#include "ptrace_regset.h"
++
++#include <elf.h>
++#include <signal.h>
++#include <sys/ptrace.h>
++#include <sys/syscall.h>
++#include <sys/uio.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/tracing.h"
++#include "berberis/guest_state/guest_state.h"
++#include "native_bridge_support/guest_state_accessor/accessor.h"
++
++#if defined(__x86_64__)
++#include <sys/user.h>
++#if defined(__BIONIC__)
++#include "bionic/tls_defines.h"
++static_assert(TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE == 10);
++#endif
++
++namespace berberis {
++namespace {
++
++// Bionic's x86_64 native-bridge slot, also consumed by debuggerd. The target
++// must publish a valid ARM64 guest-state header; native x86 registers never
++// escape through this API. Host tests temporarily publish this slot in their
++// own stopped child, restoring it before the child executes again.
++constexpr uintptr_t kGuestStateTlsOffset = 10 * sizeof(uintptr_t);
++constexpr uint64_t kNzcvMask = 0xf0000000;
++
++struct Arm64UserRegs {
++  uint64_t x[31];
++  uint64_t sp;
++  uint64_t pc;
++  uint64_t pstate;
++};
++static_assert(sizeof(Arm64UserRegs) == 272);
++static_assert(sizeof(CPUState) % sizeof(uintptr_t) == 0);
++
++int Error(int error) {
++  errno = error;
++  return -1;
++}
++
++// Access the caller's buffers through the kernel so bad guest pointers return
++// EFAULT rather than taking down the translator. Never use these for the
++// tracee: every remote access below retains ptrace's ownership/stop checks.
++bool CopyCaller(bool write, void* caller, void* local, size_t size) {
++  if (size == 0) return true;
++  iovec local_iov {local, size};
++  iovec caller_iov {caller, size};
++  // Guest clone can bypass libc's PID-cache maintenance.
++  pid_t caller_pid = syscall(__NR_getpid);
++  // syscall is variadic: the sixth kernel argument is loaded as a full word
++  // from the x86_64 stack. Plain int 0 can leave its upper half uninitialized
++  // in Bionic builds, making process_vm_* reject nonzero flags with EINVAL.
++  long result = syscall(write ? __NR_process_vm_writev : __NR_process_vm_readv,
++                        caller_pid, &local_iov, 1UL, &caller_iov, 1UL, 0UL);
++  if (result == static_cast<long>(size)) return true;
++  int error = result < 0 ? errno : EFAULT;
++  TRACE("ARM64 ptrace caller copy failed: write=%d pid=%d address=%p bytes=%zu result=%ld errno=%d",
++        write, caller_pid, caller, size, result, error);
++  errno = error;
++  return false;
++}
++
++bool ReadRemote(pid_t tid, uintptr_t address, void* buffer, size_t size) {
++  if (address > UINTPTR_MAX - size) {
++    errno = EIO;
++    return false;
++  }
++  auto* out = static_cast<uint8_t*>(buffer);
++  while (size) {
++    uintptr_t word;
++    uintptr_t aligned = address & ~(sizeof(word) - 1);
++    size_t offset = address - aligned;
++    size_t count = std::min(size, sizeof(word) - offset);
++    // Raw syscall convention distinguishes a valid all-ones word from error.
++    if (syscall(__NR_ptrace, PTRACE_PEEKDATA, tid, aligned, &word) != 0) {
++      int error = errno;
++      TRACE("ARM64 ptrace state read failed: tid=%d address=0x%llx errno=%d",
++            tid, static_cast<unsigned long long>(aligned), error);
++      errno = error;
++      return false;
++    }
++    memcpy(out, reinterpret_cast<uint8_t*>(&word) + offset, count);
++    out += count;
++    address += count;
++    size -= count;
++  }
++  return true;
++}
++
++uint64_t GuestPstate(uint16_t flags) {
++  return ((flags & CPUState::kFlagNegative) ? 1ULL << 31 : 0) |
++         ((flags & CPUState::kFlagZero) ? 1ULL << 30 : 0) |
++         ((flags & CPUState::kFlagCarry) ? 1ULL << 29 : 0) |
++         ((flags & CPUState::kFlagOverflow) ? 1ULL << 28 : 0);
++}
++
++uint16_t HostFlags(uint64_t pstate) {
++  return ((pstate & (1ULL << 31)) ? CPUState::kFlagNegative : 0) |
++         ((pstate & (1ULL << 30)) ? CPUState::kFlagZero : 0) |
++         ((pstate & (1ULL << 29)) ? CPUState::kFlagCarry : 0) |
++         ((pstate & (1ULL << 28)) ? CPUState::kFlagOverflow : 0);
++}
++
++}  // namespace
++
++int PtraceRegsetForGuestArm64(int request, pid_t tid, void* note_type, void* guest_iov) {
++  // Start with a kernel ptrace operation: preserve ESRCH for a nonexistent,
++  // running, or not-owned tracee even when the caller's iovec is also invalid.
++  user_regs_struct host {};
++  if (syscall(__NR_ptrace, PTRACE_GETREGS, tid, nullptr, &host) != 0) {
++    int error = errno;
++    TRACE("ARM64 ptrace host-register query failed: tid=%d errno=%d", tid, error);
++    return Error(error);
++  }
++  iovec iov {};
++  if (!CopyCaller(false, guest_iov, &iov, sizeof(iov))) return -1;
++  if (reinterpret_cast<uintptr_t>(note_type) != NT_PRSTATUS || iov.iov_len % 8 != 0) {
++    TRACE("unsupported ARM64 ptrace regset: request=0x%x note=%p length=%zu",
++          request, note_type, iov.iov_len);
++    return Error(EINVAL);
++  }
++
++  // A BRK interpreter slow path has fully materialized CPUState. Arbitrary
++  // asynchronous/JIT/syscall stops do not, and must not return stale GPRs.
++  // The host syscall identifies the precise stop even after SETREGSET changes
++  // guest PC. Requiring cpu.insn_addr == si_addr would break read-after-write.
++  siginfo_t info {};
++  if (syscall(__NR_ptrace, PTRACE_GETSIGINFO, tid, nullptr, &info) != 0) return -1;
++  if (info.si_signo != SIGTRAP || info.si_code != TRAP_BRKPT ||
++      host.orig_rax != __NR_rt_tgsigqueueinfo || host.rdx != SIGTRAP ||
++      host.rsi != static_cast<uint64_t>(tid)) {
++    TRACE("ARM64 ptrace regset unavailable at this stop: tid=%d signal=%d code=%d syscall=%llu",
++          tid, info.si_signo, info.si_code, static_cast<unsigned long long>(host.orig_rax));
++    return Error(EIO);
++  }
++  uint32_t instruction;
++  if (!ReadRemote(tid, reinterpret_cast<uintptr_t>(info.si_addr), &instruction,
++                  sizeof(instruction))) return -1;
++  if ((instruction & 0xffe0001f) != 0xd4200000) return Error(EIO);
++
++  uintptr_t header_address;
++  NativeBridgeGuestStateHeader header {};
++  if (host.fs_base > UINTPTR_MAX - kGuestStateTlsOffset) return Error(EIO);
++  if (!ReadRemote(tid, host.fs_base + kGuestStateTlsOffset, &header_address,
++                  sizeof(header_address)) ||
++      !ReadRemote(tid, header_address, &header, sizeof(header))) return -1;
++  if (header.signature != NATIVE_BRIDGE_GUEST_STATE_SIGNATURE ||
++      header.native_bridge_host_arch != NATIVE_BRIDGE_ARCH_X86_64 ||
++      header.native_bridge_guest_arch != NATIVE_BRIDGE_ARCH_ARM64 ||
++      header.guest_state_data_size < sizeof(ThreadState)) {
++    TRACE("ARM64 ptrace invalid state header: signature=0x%llx host=%u guest=%u size=%zu",
++          static_cast<unsigned long long>(header.signature), header.native_bridge_host_arch,
++          header.native_bridge_guest_arch, header.guest_state_data_size);
++    return Error(EIO);
++  }
++  uintptr_t state = reinterpret_cast<uintptr_t>(header.guest_state_data);
++  if (state > UINTPTR_MAX - sizeof(ThreadState) || state % alignof(ThreadState) != 0) {
++    return Error(EIO);
++  }
++  GuestThreadResidence residence;
++  if (!ReadRemote(tid, state + offsetof(ThreadState, residence), &residence,
++                  sizeof(residence))) return -1;
++  if (residence != kOutsideGeneratedCode) {
++    TRACE("ARM64 ptrace state not materialized: residence=%d", static_cast<int>(residence));
++    return Error(EIO);
++  }
++  CPUState cpu;
++  if (!ReadRemote(tid, state + offsetof(ThreadState, cpu), &cpu, sizeof(cpu))) return -1;
++
++  Arm64UserRegs regs {};
++  memcpy(regs.x, cpu.x, sizeof(regs.x));
++  regs.sp = cpu.sp;
++  regs.pc = cpu.insn_addr;
++  regs.pstate = GuestPstate(cpu.flags);
++  iov.iov_len = std::min(iov.iov_len, sizeof(regs));
++  if (request == PTRACE_GETREGSET) {
++    if (!CopyCaller(true, iov.iov_base, &regs, iov.iov_len)) return -1;
++  } else {
++    if (!CopyCaller(false, iov.iov_base, &regs, iov.iov_len)) return -1;
++    // Only NZCV/EL0t are currently represented. Do not silently promise PSTATE
++    // features (single-step, privileged modes, etc.) that the runtime lacks.
++    if (regs.pstate & ~kNzcvMask) return Error(EINVAL);
++    CPUState updated;
++    memcpy(&updated, &cpu, sizeof(cpu));
++    memcpy(updated.x, regs.x, sizeof(regs.x));
++    updated.sp = regs.sp;
++    updated.insn_addr = regs.pc;
++    updated.flags = (cpu.flags & ~kFlagsNZCVMask) | HostFlags(regs.pstate);
++    for (size_t offset = 0; offset < sizeof(cpu); offset += sizeof(uintptr_t)) {
++      uintptr_t before, after;
++      memcpy(&before, reinterpret_cast<uint8_t*>(&cpu) + offset, sizeof(before));
++      memcpy(&after, reinterpret_cast<uint8_t*>(&updated) + offset, sizeof(after));
++      if (before != after &&
++          syscall(__NR_ptrace, PTRACE_POKEDATA, tid,
++                  state + offsetof(ThreadState, cpu) + offset, after) != 0) return -1;
++    }
++  }
++  // Linux updates only iov_len, and only following a successful transfer.
++  if (!CopyCaller(true, reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(guest_iov) +
++                                                offsetof(iovec, iov_len)),
++                  &iov.iov_len, sizeof(iov.iov_len))) return -1;
++  TRACE("ARM64 ptrace regset: request=0x%x tid=%d bytes=%zu pc=0x%llx",
++        request, tid, iov.iov_len, static_cast<unsigned long long>(regs.pc));
++  return 0;
++}
++
++}  // namespace berberis
++
++#else
++namespace berberis {
++int PtraceRegsetForGuestArm64(int, pid_t, void*, void*) {
++  errno = EOPNOTSUPP;
++  return -1;
++}
++}  // namespace berberis
++#endif
+diff --git a/kernel_api/arm64/ptrace_regset.h b/kernel_api/arm64/ptrace_regset.h
+new file mode 100644
+index 00000000..718ce149
+--- /dev/null
++++ b/kernel_api/arm64/ptrace_regset.h
+@@ -0,0 +1,12 @@
++// Copyright 2026 The Droidloom Authors
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <sys/types.h>
++
++namespace berberis {
++
++int PtraceRegsetForGuestArm64(int request, pid_t tid, void* note_type, void* guest_iov);
++
++}  // namespace berberis
+diff --git a/kernel_api/arm64/syscall_emulation_arch.cc b/kernel_api/arm64/syscall_emulation_arch.cc
+index 973da1bf..9b3e66fa 100644
+--- a/kernel_api/arm64/syscall_emulation_arch.cc
++++ b/kernel_api/arm64/syscall_emulation_arch.cc
+@@ -14,16 +14,20 @@
+  * limitations under the License.
+  */
+ 
++#include <signal.h>
++#include <sys/ptrace.h>
+ #include <sys/stat.h>
+ 
+ #include <cstddef>
+ #include <tuple>
+ 
++#include "berberis/base/tracing.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/kernel_api/fcntl_emulation.h"
+ #include "berberis/kernel_api/sys_ptrace_emulation.h"
+ 
+ #include "arm64/guest_types.h"
++#include "arm64/ptrace_regset.h"
+ 
+ namespace berberis {
+ 
+@@ -31,7 +35,32 @@ std::tuple<bool, int> GuestFcntlArch(int, int, long) {
+   return {false, -1};
+ }
+ 
+-std::tuple<bool, int> PtraceForGuestArch(int, pid_t, void*, void*) {
++std::tuple<bool, int> PtraceForGuestArch(int request, pid_t pid, void* addr, void* data) {
++  // ARM64 and x86_64 share the Linux LP64 siginfo/event-message layout.
++  // Forward the actual query, including kernel pointer/permission checks.
++  // Emulated BRK supplies guest fault metadata before the ptrace stop, so
++  // GETSIGINFO must not turn it back into a host software-signal description.
++  // Register-set requests remain separate: host registers are NOT guest GPRs.
++  static_assert(sizeof(long) == 8);
++  static_assert(sizeof(siginfo_t) == 128);
++  switch (request) {
++    case PTRACE_GETREGSET:
++    case PTRACE_SETREGSET: {
++      int result = PtraceRegsetForGuestArm64(request, pid, addr, data);
++      int saved_errno = errno;
++      TRACE("ARM64 ptrace regset result: request=0x%x tid=%d note=%p result=%d errno=%d",
++            request, pid, addr, result, result < 0 ? saved_errno : 0);
++      errno = saved_errno;
++      return {true, result};
++    }
++    case PTRACE_GETSIGINFO:
++    case PTRACE_GETEVENTMSG:
++#if defined(__GLIBC__)
++      return {true, ptrace(static_cast<enum __ptrace_request>(request), pid, addr, data)};
++#else
++      return {true, ptrace(request, pid, addr, data)};
++#endif
++  }
+   return {false, -1};
+ }
+ 
+diff --git a/runtime_primitives/interpret_helpers_arm64.cc b/runtime_primitives/interpret_helpers_arm64.cc
+index 3a889405..7dc1512c 100644
+--- a/runtime_primitives/interpret_helpers_arm64.cc
++++ b/runtime_primitives/interpret_helpers_arm64.cc
+@@ -47,24 +47,23 @@ void UndefinedInsn(GuestAddr pc) {
+ }
+ 
+ void BreakpointInsn(GuestAddr pc) {
+-  // BRK #imm delivers a synchronous SIGTRAP. Mirror UndefinedInsn's self-tgkill,
+-  // but with SIGTRAP: the Berberis host signal handler catches it and routes it
+-  // to the guest's SIGTRAP action with the guest PC at the BRK instruction, so a
+-  // guest debugger or sanitizer trap-handler can read the breakpoint immediate
+-  // from the faulting instruction. With no guest handler installed the default
+-  // SIGTRAP action terminates — the architecturally-correct outcome for BRK
+-  // (and strictly better than the previous illegal-instruction SIGILL).
++  // Supply architectural siginfo at the kernel boundary, not only when we
++  // dispatch the guest handler: a ptrace observer sees the signal before that
++  // dispatch. raise()/tgkill() instead expose SI_QUEUE/SI_TKILL and sender IDs
++  // in the union where a breakpoint's faulting guest address belongs.
++  // Linux permits a thread to send kernel-style siginfo to itself. Use fresh
++  // syscall IDs (also after guest fork/clone), targeting this exact thread.
+   auto* addr = ToHostAddr<const uint32_t>(pc);
+   uint32_t code;
+   memcpy(&code, addr, sizeof(code));
+   TRACE("BRK arm64 instruction 0x%" PRIx32 " at %p -> SIGTRAP", code, addr);
+-#ifdef __GLIBC__
+   pid_t pid = syscall(__NR_getpid);
+   pid_t tid = syscall(__NR_gettid);
+-  syscall(SYS_tgkill, pid, tid, SIGTRAP);
+-#else
+-  raise(SIGTRAP);
+-#endif
++  siginfo_t info {};
++  info.si_signo = SIGTRAP;
++  info.si_code = TRAP_BRKPT;
++  info.si_addr = ToHostAddr<void>(pc);
++  CHECK_EQ(syscall(__NR_rt_tgsigqueueinfo, pid, tid, SIGTRAP, &info), 0);
+ }
+ 
+ }  // namespace berberis
+-- 
+2.56.0.windows.4
+

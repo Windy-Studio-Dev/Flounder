@@ -8,21 +8,14 @@
   It adds:
     - the Flounder device tree (device/windy/flounder)
     - DigitalisX64, the open-source ARM64 -> x86_64 binary translation backend
+      (replaces the closed libndk_translation shipped by Google's emulator images)
 
   Cuttlefish (device/google/cuttlefish) is already part of the AOSP default
   manifest, so it is NOT re-declared here.
 
-  The ARM64 translation itself is used as a *prebuilt bundle*
-  (vendor/digitalis/prebuilts, fetched by scripts/fetch-digitalis.sh), so the
-  AOSP frameworks/libs/binary_translation project is left in the default
-  manifest. To build the translation from source instead, remove that project
-  and add DigitalisX64's fork, as their own manifest does:
-
-    <remove-project path="frameworks/libs/binary_translation"
-                    name="platform/frameworks/libs/binary_translation" />
-    <project path="frameworks/libs/binary_translation"
-             name="DigitalisX64/platform_frameworks_libs_binary_translation"
-             remote="github" revision="android17" />
+  The translation layer is built from DigitalisX64 source (android17 branch,
+  AOSP android17-release). Teto's patches are applied on top by
+  scripts/sync.sh (see patches/teto/ and docs/DIGITALIS.md).
 -->
 <manifest>
   <remote name="github" fetch="https://github.com/" />
@@ -30,4 +23,11 @@
 
   <!-- Flounder device tree -->
   <project path="device/windy/flounder" name="Flounder" remote="windy" revision="main" />
+
+  <!-- DigitalisX64: open-source ARM64 -> x86_64 binary translation (Berberis) -->
+  <remove-project path="frameworks/libs/binary_translation"
+                  name="platform/frameworks/libs/binary_translation" />
+  <project path="frameworks/libs/binary_translation"
+           name="DigitalisX64/platform_frameworks_libs_binary_translation"
+           remote="github" revision="android17" />
 </manifest>

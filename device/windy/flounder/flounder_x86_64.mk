@@ -42,16 +42,20 @@ PRODUCT_VENDOR_PROPERTIES += \
 # The Cuttlefish board already declares the ARM64 native-bridge ABIs
 # (TARGET_NATIVE_BRIDGE_ARCH := arm64, TARGET_NATIVE_BRIDGE_ABI := arm64-v8a, ...).
 # Flounder replaces the *closed* libndk_translation/houdini with Digitalis's
-# open Berberis backend, shipped as a binary-only prebuilt bundle on GitHub
-# Releases (digitalis_prebuilts, branch android17).
+# open Berberis backend.
 #
-# Bundle: drop `vendor/digitalis/prebuilts/` into the AOSP tree and inherit it
-# from this product (see docs/DIGITALIS.md for the fetch step). The inherit must
-# come after runtime_libart.mk so the native-bridge property override wins.
+# The translation layer is built *from source*: local_manifests/flounder.xml
+# replaces the AOSP project with DigitalisX64's fork
+# (frameworks/libs/binary_translation, android17 branch), and Teto's patches
+# are applied on top (see patches/teto/ and scripts/sync.sh). The product
+# inherits Digitalis's own enable_arm64_to_x86_64.mk, which adds the native
+# bridge packages and overrides the ro.dalvik.vm.native.bridge?=0 default from
+# runtime_libart.mk. The inherit must stay at the end of this file so the
+# property override wins.
 # ---------------------------------------------------------------------------
-ifneq ($(wildcard vendor/digitalis/prebuilts/digitalis-prebuilts.mk),)
-  $(call inherit-product, vendor/digitalis/prebuilts/digitalis-prebuilts.mk)
+ifneq ($(wildcard frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk),)
+  $(call inherit-product, frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk)
 else
-  $(info [flounder] vendor/digitalis/prebuilts not found: skipping Digitalis; \
-    run scripts/fetch-digitalis.sh (docs/DIGITALIS.md) and re-build)
+  $(info [flounder] frameworks/libs/binary_translation not synced: Digitalis \
+    is skipped; run scripts/sync.sh (docs/DIGITALIS.md) and re-build)
 endif

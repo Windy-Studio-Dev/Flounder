@@ -22,7 +22,9 @@ AOSP 17's Cuttlefish product
 - `device/google/cuttlefish/shared/phone/device_vendor.mk` (vendor)
 - `vsoc_x86_64/bootloader.mk` + `vsoc_x86_64/kernel.mk` (boot images)
 
-Flounder adds only identity + (once verified) the Digitalis translation layer.
+Flounder adds only identity + the Digitalis translation layer, inherited from
+source via `frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk`
+(DigitalisX64's `android17` fork, with Teto patches in `patches/teto/`).
 
 ## Naming
 

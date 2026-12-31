@@ -59,14 +59,15 @@ Cuttlefish 的产品，**这些兼容层不再需要**：
   lunch 并产出 `out/target/product/vsoc_x86_64/*.img`。
 - **P2 crosvm 启动**：用 EasyDroid 的 crosvm（WHPX）把 Flounder 镜像跑起来到 `BOOT_COMPLETED`
   （需要配好 `--gpu gfxstream`、virtio-console 串口、内核 cmdline）。
-- **P3 Digitalis 接入**：把 Digitalis 的 prebuilt bundle（android17-2026-11-23）接进 native bridge，
-  用 ARM64 APK（割绳子 / 蔚蓝档案）验证。
+- **P3 Digitalis 接入**：从源码接入 Digitalis（`frameworks/libs/binary_translation`，android17），
+  叠加 Teto 补丁（`patches/teto/`），用 ARM64 APK（割绳子 / 蔚蓝档案）验证。
 - **P4 EasyDroid 宿主适配**：启动参数、boot 进度、adb（`EASYDROID_ADB_PORT`）、键位映射等。
 
 ## 未决问题
 
 - AOSP 17 的 Cuttlefish 产品里有没有 GMS/Google 专有组件？（`aosp_cf_*` 是 AOSP 产品，应当没有；
   P1 构建后检查 `PRODUCT_PACKAGES`。）
-- Digitalis 的 prebuilt bundle 需要怎样的 product 片段才能生效（见 docs/DIGITALIS.md）。
+- Digitalis 源码构建的 product 片段（`enable_arm64_to_x86_64.mk`）已在设备树末尾继承；
+  待 P1 编译验证。备选的 prebuilt bundle 路径见 docs/DIGITALIS.md。
 - 内核：Cuttlefish 的预编译 kernel 是否满足 `ia32_emulation=true` 与 WHPX/crosvm 启动。
 - 宿主的 crosvm 目前是 AOSP 12 时代适配的（gfxstream host 等），跑 AOSP 17 guest 可能还要更新。

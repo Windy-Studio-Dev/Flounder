@@ -1,0 +1,230 @@
+From 39e3aed979007ffe43f111573df2a3c090dc9b21 Mon Sep 17 00:00:00 2001
+From: Doctor Logix <doctor.logix@gmail.com>
+Date: Wed, 9 Sep 2026 23:17:53 +0200
+Subject: [PATCH] Isolate guest JNI function tables from host ART callbacks
+
+Copy each distinct host JNIEnv table onto a separate read-only guest page while retaining the existing function trampolines. Guest-installed ARM64 hooks no longer replace entries called directly by x86 ART. This isolates guest hooks; it does not emulate arbitrary hooks into host ART. Add three table isolation and sharing regressions.
+
+Validation of the combined Droidloom branch: Android NativeBridge build succeeded; host suite 3743 passed, 3 skipped, 0 failed (2 disabled). The unchanged Brawl Stars 69.252 APK launched successfully on the local x86_64 Droidloom cell and the user confirmed it works.
+---
+ Android.bp                  |  1 +
+ jni/Android.bp              | 10 +++++
+ jni/guest_jni_table.h       | 35 +++++++++++++++++
+ jni/guest_jni_table_test.cc | 76 +++++++++++++++++++++++++++++++++++++
+ jni/jni_trampolines.cc      | 18 +++++----
+ 5 files changed, 132 insertions(+), 8 deletions(-)
+ create mode 100644 jni/guest_jni_table.h
+ create mode 100644 jni/guest_jni_table_test.cc
+
+diff --git a/Android.bp b/Android.bp
+index 9c9a2eaa..e1f097d9 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -434,6 +434,7 @@ cc_test_host {
+                 "libberberis_lite_translator_arm64_to_x86_64_unit_tests",
+                 "libberberis_kernel_api_arm64_unit_tests",
+                 "libberberis_guest_os_primitives_arm64_unit_tests",
++                "libberberis_jni_table_unit_tests",
+                 "libberberis_digitalis_extra_proxy_arm64_unit_tests",
+                 "libberberis_decoder_arm64_unit_tests",
+                 "libberberis_interpreter_arm64_unit_tests",
+diff --git a/jni/Android.bp b/jni/Android.bp
+index 8aa80fd4..9390ca54 100644
+--- a/jni/Android.bp
++++ b/jni/Android.bp
+@@ -18,6 +18,16 @@ package {
+     default_applicable_licenses: ["Android-Apache-2.0"],
+ }
+ 
++cc_test_library {
++    name: "libberberis_jni_table_unit_tests",
++    defaults: ["berberis_test_library_defaults_64"],
++    srcs: ["guest_jni_table_test.cc"],
++    header_libs: [
++        "jni_headers",
++        "libberberis_base_headers",
++    ],
++}
++
+ python_binary_host {
+     name: "gen_jni_trampolines",
+     main: "gen_jni_trampolines.py",
+diff --git a/jni/guest_jni_table.h b/jni/guest_jni_table.h
+new file mode 100644
+index 00000000..7659a5df
+--- /dev/null
++++ b/jni/guest_jni_table.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 The Droidloom Authors
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <jni.h>
++
++#include <cstring>
++
++#include "berberis/base/mmap.h"
++
++namespace berberis {
++
++// JNIEnv is a pointer to an ABI-specific function table. Sharing the table
++// itself lets a guest-installed ARM callback become a host x86 call target.
++// Keep one guest table per host table, on its own page so a guest mprotect of
++// this table cannot alter unrelated runtime allocations. Native function
++// pointers initially retain their registered guest-call trampolines; guest
++// replacements stay guest-side. This is not a bridge for hooks into host ART.
++class GuestJniTable {
++ public:
++  explicit GuestJniTable(const JNINativeInterface& host) : storage_(sizeof(host)) {
++    memcpy(storage_.data(), &host, sizeof(host));
++    MprotectOrDie(storage_.data(), storage_.size(), PROT_READ);
++  }
++
++  const JNINativeInterface* table() {
++    return static_cast<const JNINativeInterface*>(storage_.data());
++  }
++
++ private:
++  ScopedMmap storage_;
++};
++
++}  // namespace berberis
+diff --git a/jni/guest_jni_table_test.cc b/jni/guest_jni_table_test.cc
+new file mode 100644
+index 00000000..e90b532e
+--- /dev/null
++++ b/jni/guest_jni_table_test.cc
+@@ -0,0 +1,76 @@
++// Copyright 2026 The Droidloom Authors
++// SPDX-License-Identifier: Apache-2.0
++
++#include "guest_jni_table.h"
++
++#include "gtest/gtest.h"
++
++#include <sys/uio.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <cstdint>
++#include <cstring>
++#include <map>
++
++namespace berberis {
++namespace {
++
++jclass HostFindClass(JNIEnv*, const char*) { return reinterpret_cast<jclass>(0x1234); }
++jclass GuestFindClass(JNIEnv*, const char*) { return reinterpret_cast<jclass>(0x5678); }
++
++TEST(GuestJniTable, CopiesAllSlotsToAnIsolatedReadOnlyPage) {
++  JNINativeInterface host {};
++  host.FindClass = HostFindClass;
++  GuestJniTable guest(host);
++  ASSERT_NE(guest.table(), &host);
++  EXPECT_TRUE(IsAlignedPageSize(reinterpret_cast<uintptr_t>(guest.table())));
++  EXPECT_EQ(memcmp(guest.table(), &host, sizeof(host)), 0);
++  EXPECT_EQ(guest.table()->FindClass(nullptr, "x"), reinterpret_cast<jclass>(0x1234));
++
++  auto replacement = GuestFindClass;
++  iovec local {&replacement, sizeof(replacement)};
++  iovec remote {const_cast<decltype(host.FindClass)*>(&guest.table()->FindClass),
++                sizeof(replacement)};
++  EXPECT_EQ(process_vm_writev(getpid(), &local, 1, &remote, 1, 0), -1);
++  EXPECT_EQ(errno, EFAULT);
++}
++
++TEST(GuestJniTable, GuestHookDoesNotOverwriteHostCallback) {
++  JNINativeInterface host {};
++  host.FindClass = HostFindClass;
++  GuestJniTable guest(host);
++  auto* writable = const_cast<JNINativeInterface*>(guest.table());
++  ASSERT_EQ(mprotect(writable, AlignUpPageSize(sizeof(*writable)), PROT_READ | PROT_WRITE), 0);
++  writable->FindClass = GuestFindClass;
++  JNIEnv guest_env {guest.table()};
++  JNIEnv host_env {&host};
++  EXPECT_EQ(guest_env.FindClass("x"), reinterpret_cast<jclass>(0x5678));
++  EXPECT_EQ(host_env.FindClass("x"), reinterpret_cast<jclass>(0x1234));
++  EXPECT_EQ(host.FindClass, HostFindClass);
++}
++
++TEST(GuestJniTable, SharesGuestHooksOnlyWithinTheSameHostTable) {
++  JNINativeInterface first {};
++  first.FindClass = HostFindClass;
++  JNINativeInterface second = first;
++  std::map<const JNINativeInterface*, GuestJniTable> tables;
++  auto [one, created] = tables.try_emplace(&first, first);
++  EXPECT_TRUE(created);
++  auto [same, repeated] = tables.try_emplace(&first, first);
++  EXPECT_FALSE(repeated);
++  auto [other, distinct] = tables.try_emplace(&second, second);
++  EXPECT_TRUE(distinct);
++  EXPECT_EQ(one->second.table(), same->second.table());
++  EXPECT_NE(one->second.table(), other->second.table());
++  auto* writable = const_cast<JNINativeInterface*>(one->second.table());
++  ASSERT_EQ(mprotect(writable, AlignUpPageSize(sizeof(*writable)), PROT_READ | PROT_WRITE), 0);
++  writable->FindClass = GuestFindClass;
++  EXPECT_EQ(same->second.table()->FindClass, GuestFindClass);
++  EXPECT_EQ(other->second.table()->FindClass, HostFindClass);
++  EXPECT_EQ(first.FindClass, HostFindClass);
++  EXPECT_EQ(second.FindClass, HostFindClass);
++}
++
++}  // namespace
++}  // namespace berberis
+diff --git a/jni/jni_trampolines.cc b/jni/jni_trampolines.cc
+index b47f3f1b..6bd5e9c3 100644
+--- a/jni/jni_trampolines.cc
++++ b/jni/jni_trampolines.cc
+@@ -41,6 +41,7 @@
+ #include "berberis/runtime_primitives/runtime_library.h"
+ 
+ #include "guest_jni_trampolines.h"
++#include "guest_jni_table.h"
+ 
+ // #define LOG_JNI(...) TRACE_AND_ALOGE(__VA_ARGS__)
+ #define LOG_JNI(...)
+@@ -395,16 +396,16 @@ std::atomic<uint32_t> g_java_vm_wrapped = {0};
+ // addresses.
+ std::mutex g_jni_wrap_mutex;
+ 
+-void WrapJNIEnvTableOnce(JNIEnv* host_jni_env) {
+-  if (host_jni_env == nullptr) {
+-    return;
+-  }
+-  static auto* g_wrapped_jni_tables = new std::map<const void*, char>();
+-  const void* table = *reinterpret_cast<const void* const*>(host_jni_env);
++const JNINativeInterface* GetGuestJNIEnvTable(JNIEnv* host_jni_env) {
++  static auto* g_guest_jni_tables = new std::map<const JNINativeInterface*, GuestJniTable>();
++  const auto* table = host_jni_env->functions;
+   std::lock_guard<std::mutex> lock(g_jni_wrap_mutex);
+-  if (g_wrapped_jni_tables->emplace(table, 0).second) {
++  auto [entry, created] = g_guest_jni_tables->try_emplace(table, *table);
++  if (created) {
+     WrapJNIEnv(host_jni_env);
++    TRACE("JNI guest function table isolated: host=%p guest=%p", table, entry->second.table());
+   }
++  return entry->second.table();
+ }
+ // endregion
+ 
+@@ -418,7 +419,7 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
+   // Wrap this host env's JNINativeInterface table the first time we see it.
+   // Per-table (not a single process-global flag) so a second Java runtime's
+   // fresh table — e.g. Chromium's forked sandboxed renderer — is wrapped too.
+-  WrapJNIEnvTableOnce(host_jni_env);
++  const auto* guest_functions = GetGuestJNIEnvTable(host_jni_env);
+   // endregion
+ 
+   std::lock_guard<std::mutex> lock(g_jni_guard_mutex);
+@@ -432,6 +433,7 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
+ 
+   mapping.guest_jni_envs.emplace_back(*host_jni_env);
+   JNIEnv* guest_jni_env = &mapping.guest_jni_envs.back();
++  guest_jni_env->functions = guest_functions;
+   auto [unused_it1, host_to_guest_inserted] =
+       mapping.host_to_guest_jni_env.try_emplace(host_jni_env, guest_jni_env);
+   CHECK(host_to_guest_inserted);
+-- 
+2.56.0.windows.4
+

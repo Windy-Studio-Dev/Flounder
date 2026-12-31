@@ -1,0 +1,1489 @@
+From 6af0d88d25a1939861dfe77e3d4b7483bfb845d0 Mon Sep 17 00:00:00 2001
+From: Doctor Logix <doctor.logix@gmail.com>
+Date: Wed, 9 Sep 2026 23:17:31 +0200
+Subject: [PATCH] Honor ARM64 FPCR rounding across interpreter and JIT tiers
+
+Use guest-directed rounding for half conversions and arithmetic, distinguish FRINTN from FPCR-directed FRINTX/FRINTI, and avoid FP64-to-FP16 double rounding through FP32. Add shared instruction-level regressions across interpreter, lite, and heavy execution.
+---
+ heavy_optimizer/arm64/frontend.cc             |  37 ++--
+ heavy_optimizer/arm64/frontend.h              |  14 +-
+ heavy_optimizer/arm64/frontend_tests.cc       |  39 +++-
+ interpreter/arm64/interpreter.h               | 179 +++++++--------
+ .../lite_translate_region_exec_tests.cc       |  69 ++++++
+ .../lite_translator_fp_dataproc.inc           |  55 ++---
+ .../lite_translator_fp_scalar.inc             |   2 +-
+ .../lite_translator_simd_fp_misc.inc          |  12 +-
+ .../lite_translator_simd_indexed.inc          |  14 +-
+ ..._translator_simd_scalar_pairwise_shift.inc |   2 +-
+ ...lite_translator_simd_scalar_three_same.inc |   6 +-
+ .../lite_translator_simd_three_same.inc       |  45 ++--
+ .../lite_translator_simd_two_reg_misc.inc     |  36 ++-
+ .../berberis/test_utils/arm64_fp_rounding.h   | 209 ++++++++++++++++++
+ 14 files changed, 495 insertions(+), 224 deletions(-)
+ create mode 100644 test_utils/include/berberis/test_utils/arm64_fp_rounding.h
+
+diff --git a/heavy_optimizer/arm64/frontend.cc b/heavy_optimizer/arm64/frontend.cc
+index 2d643ea2..90860034 100644
+--- a/heavy_optimizer/arm64/frontend.cc
++++ b/heavy_optimizer/arm64/frontend.cc
+@@ -4264,8 +4264,8 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
+       case 0b001001: round_imm = int8_t{0x02}; break;  // FRINTP
+       case 0b001010: round_imm = int8_t{0x01}; break;  // FRINTM
+       case 0b001011: round_imm = int8_t{0x03}; break;  // FRINTZ
+-      case 0b001110: round_imm = int8_t{0x00}; break;  // FRINTX
+-      case 0b001111: round_imm = int8_t{0x08}; break;  // FRINTI
++      case 0b001110: round_imm = int8_t{0x04}; break;  // FRINTX
++      case 0b001111: round_imm = int8_t{0x0c}; break;  // FRINTI
+       default:
+         UndefinedReturningVoid();
+         return;
+@@ -4303,28 +4303,17 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
+     return;
+   }
+ 
+-  // FCVT Hd, Sn / FCVT Hd, Dn (opcode 0b000111): narrow to half. Needs F16C. For
+-  // a double source, narrow double->single first (into a zeroed reg so lanes 1..3
+-  // stay +0.0), then VCVTPS2PH single->half. Mirrors lite_translator_fp_dataproc.
++  // FCVT Hd, Sn (opcode 0b000111): narrow to half with FPCR rounding. F16C
++  // cannot directly narrow FP64; use the interpreter for FCVT Hd,Dn to avoid
++  // double rounding through FP32, as in the lite tier.
+   if (args.opcode == 0b000111) {
+-    if (!host_platform::kHasF16C) {
++    if (is_double || !host_platform::kHasF16C) {
+       UndefinedReturningVoid();
+       return;
+     }
+     FpRegister src = GetVRegScalar(args.rn, is_double);
+     FpRegister s32 = AllocZeroedSimdReg();  // lanes 1..3 = +0.0
+-    if (is_double) {
+-      // Narrow double->single into a fresh reg, then MOVSS lane 0 into the
+-      // zeroed s32. Funneling the double path through the same MOVSS-into-zeroed
+-      // step as the single path keeps the narrow's input identical for both (a
+-      // Cvtsd2ss result read directly by the in-place VCVTPS2PH does not
+-      // materialize under the local optimizer).
+-      FpRegister single = AllocZeroedSimdReg();
+-      builder_.Gen<x86_64::Cvtsd2ssXRegXReg>(single.machine_reg(), src.machine_reg());
+-      builder_.Gen<x86_64::MovssXRegXReg>(s32.machine_reg(), single.machine_reg());
+-    } else {
+-      builder_.Gen<x86_64::MovssXRegXReg>(s32.machine_reg(), src.machine_reg());  // lane 0 only
+-    }
++    builder_.Gen<x86_64::MovssXRegXReg>(s32.machine_reg(), src.machine_reg());  // lane 0 only
+     EmitNarrowF32ToHalfAndStore(args.rd, s32);
+     return;
+   }
+@@ -4426,7 +4415,7 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
+   // away, 0b001100) has no native ROUND* imm; it is handled just below via the
+   // copysign(0.5)+truncate sequence with a magnitude gate. Mirrors
+   // lite_translator.h::FpDataProc1's FP32/FP64 FRINT switch (FRINTN->0x00,
+-  // FRINTP->0x02, FRINTM->0x01, FRINTZ->0x03, FRINTX->0x00, FRINTI->0x08).
++  // FRINTP->0x02, FRINTM->0x01, FRINTZ->0x03, FRINTX->0x04, FRINTI->0x0c).
+   {
+     int8_t round_imm = 0;
+     bool is_frint = true;
+@@ -4435,8 +4424,8 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
+       case 0b001001: round_imm = int8_t{0x02}; break;  // FRINTP (toward +inf)
+       case 0b001010: round_imm = int8_t{0x01}; break;  // FRINTM (toward -inf)
+       case 0b001011: round_imm = int8_t{0x03}; break;  // FRINTZ (toward zero)
+-      case 0b001110: round_imm = int8_t{0x00}; break;  // FRINTX (FPCR; RNE)
+-      case 0b001111: round_imm = int8_t{0x08}; break;  // FRINTI (SAE+RNE)
++      case 0b001110: round_imm = int8_t{0x04}; break;  // FRINTX (FPCR)
++      case 0b001111: round_imm = int8_t{0x0c}; break;  // FRINTI (FPCR, no inexact)
+       default: is_frint = false; break;
+     }
+     if (is_frint) {
+@@ -10985,7 +10974,7 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscA
+     // (lite_translator.h::AdvSimdTwoRegMisc kFrintnV.. path):
+     //   FRINTN -> imm=0x00 (nearest-even), FRINTM -> 0x01 (toward -inf),
+     //   FRINTP -> 0x02 (toward +inf), FRINTZ -> 0x03 (toward zero),
+-    //   FRINTX/FRINTI -> 0x04 (use MXCSR; default RNE matches ARM's FPCR).
++    //   FRINTX/FRINTI -> 0x04/0x0c (MXCSR, no inexact for FRINTI).
+     // FP64 .2D needs ROUNDPD (not allowlisted in the heavy backend) and FP16
+     // needs the F16C round-trip, so both bail to lite→interp, mirroring the
+     // lite FP32-only fast path used by the sibling FCVT* V converts.
+@@ -11001,8 +10990,8 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscA
+         case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV: round_imm = int8_t{0x01}; break;
+         case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV: round_imm = int8_t{0x02}; break;
+         case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV: round_imm = int8_t{0x03}; break;
+-        // FRINTX / FRINTI follow the current FPCR rounding mode; treat MXCSR
+-        // (default RNE) as the canonical mode via the ROUND* "use MXCSR" bit.
++        case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV: round_imm = int8_t{0x0c}; break;
++        // FRINTX follows guest FPCR via MXCSR and may raise inexact.
+         default: round_imm = int8_t{0x04}; break;
+       }
+       if (args.is_fp16) {
+diff --git a/heavy_optimizer/arm64/frontend.h b/heavy_optimizer/arm64/frontend.h
+index f613d1ce..f465f471 100644
+--- a/heavy_optimizer/arm64/frontend.h
++++ b/heavy_optimizer/arm64/frontend.h
+@@ -764,12 +764,12 @@ class HeavyOptimizerFrontend {
+   }
+ 
+   // Narrow the FP32 in lane 0 of `val` (lanes 1..3 must be +0.0) to FP16 and
+-  // commit to V[reg] scalar with upper bytes zeroed. VCVTPS2PH RNE (imm=0) is the
+-  // single rounding; +0.0 upper lanes narrow to 0x0000 so bits[31:16] of lane 0
++  // commit to V[reg] scalar with upper bytes zeroed. VCVTPS2PH uses MXCSR.RC
++  // (guest FPCR.RMode); +0.0 upper lanes narrow to 0x0000 so bits[31:16] of lane 0
+   // are zero when SetVRegScalar copies it. Caller must have checked F16C.
+   void EmitNarrowF32ToHalfAndStore(uint8_t reg, FpRegister val) {
+     builder_.Gen<x86_64::Vcvtps2phXRegXRegImm>(val.machine_reg(), val.machine_reg(),
+-                                               int8_t{0});
++                                               int8_t{4});
+     SetVRegScalar(reg, val, /*is_double=*/false);
+   }
+ 
+@@ -795,15 +795,15 @@ class HeavyOptimizerFrontend {
+   }
+ 
+   // Narrow FP32 arithmetic results back to FP16 and commit to V[rd]. `lo` holds the 4
+-  // result FP32 for lanes 0..3; for q, `hi` holds lanes 4..7. VCVTPS2PH RNE (imm=0) is
+-  // the single rounding (exact for one FP16 op — FP32 mantissa strictly contains FP16's);
++  // result FP32 for lanes 0..3; for q, `hi` holds lanes 4..7. VCVTPS2PH uses
++  // MXCSR.RC (guest FPCR.RMode) for the final narrowing;
+   // it packs 4 halves into the low 64 of its dst and zeroes the upper 64. For .8H the
+   // high group is shifted into the upper 64 (PSLLDQ 8) and OR'd in. SetVRegFull zeroes
+   // Vd[127:64] for q=0. Caller must have checked host_platform::kHasF16C.
+   void EmitNarrowHalfVecAndStore(uint8_t rd, FpRegister lo, FpRegister hi, bool q) {
+-    builder_.Gen<x86_64::Vcvtps2phXRegXRegImm>(lo.machine_reg(), lo.machine_reg(), int8_t{0});
++    builder_.Gen<x86_64::Vcvtps2phXRegXRegImm>(lo.machine_reg(), lo.machine_reg(), int8_t{4});
+     if (q) {
+-      builder_.Gen<x86_64::Vcvtps2phXRegXRegImm>(hi.machine_reg(), hi.machine_reg(), int8_t{0});
++      builder_.Gen<x86_64::Vcvtps2phXRegXRegImm>(hi.machine_reg(), hi.machine_reg(), int8_t{4});
+       builder_.Gen<x86_64::PslldqXRegImm>(hi.machine_reg(), int8_t{8});
+       builder_.Gen<x86_64::PorXRegXReg>(lo.machine_reg(), hi.machine_reg());
+     }
+diff --git a/heavy_optimizer/arm64/frontend_tests.cc b/heavy_optimizer/arm64/frontend_tests.cc
+index 8e031345..4e7568f3 100644
+--- a/heavy_optimizer/arm64/frontend_tests.cc
++++ b/heavy_optimizer/arm64/frontend_tests.cc
+@@ -30,6 +30,7 @@
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/scoped_exec_region.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
++#include "berberis/test_utils/arm64_fp_rounding.h"
+ 
+ namespace berberis {
+ 
+@@ -575,9 +576,43 @@ bool RunOneInstruction(ThreadState* state, GuestAddr stop_pc) {
+ 
+ class Arm64HeavyOptimizerFrontendTest : public ::testing::Test {
+  protected:
++  bool RunRoundingInstruction(uint32_t insn, bool fallback) {
++    // Existing heavy coverage excludes FCVTN to half and vector FP64 FRINT.
++    // Require their explicit decline, then validate the interpreter fallback;
++    // the lite fixture independently requires JIT coverage for these forms.
++    fallback |= (insn & ~(1u << 30)) == 0x0e216820 || insn == 0x4e618820 ||
++                insn == 0x6e619820 || insn == 0x6ee19820;
++    state_.cpu.insn_addr = ToGuestAddr(&insn);
++    bool translated = RunOneInstruction(&state_, ToGuestAddr(&insn) + sizeof(insn));
++    if (!fallback) return translated;
++    EXPECT_FALSE(translated) << "Expected interpreter fallback for " << std::hex << insn;
++    if (translated) return false;
++    state_.cpu.insn_addr = ToGuestAddr(&insn);
++    InterpretInsn(&state_);
++    return true;
++  }
+   ThreadState state_{};
+ };
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, FpRoundingRegressionHalfConversionsHeavy) {
++  if (!host_platform::kHasF16C) GTEST_SKIP() << "F16C required";
++  fp_rounding_test::HalfConversions(state_, [&](uint32_t insn, bool fallback) {
++    return RunRoundingInstruction(insn, fallback);
++  });
++}
++TEST_F(Arm64HeavyOptimizerFrontendTest, FpRoundingRegressionFrintHeavy) {
++  if (!host_platform::kHasF16C) GTEST_SKIP() << "F16C required";
++  fp_rounding_test::Frint(state_, [&](uint32_t insn, bool fallback) {
++    return RunRoundingInstruction(insn, fallback);
++  });
++}
++TEST_F(Arm64HeavyOptimizerFrontendTest, FpRoundingRegressionHalfArithmeticHeavy) {
++  if (!host_platform::kHasF16C) GTEST_SKIP() << "F16C required";
++  fp_rounding_test::HalfArithmetic(state_, [&](uint32_t insn, bool fallback) {
++    return RunRoundingInstruction(insn, fallback);
++  });
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, MovzX0Basic) {
+   static const uint32_t code[] = {MovzX(0, 0x1234)};
+   state_.cpu.insn_addr = ToGuestAddr(code);
+@@ -8058,7 +8093,9 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtDtoH) {
+   SetVf64(&state_, 1, 2.0);
+   bool ok = false;
+   RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+-  ASSERT_TRUE(ok);
++  ASSERT_FALSE(ok);  // F16C's FP32 intermediate could double-round.
++  state_.cpu.insn_addr = ToGuestAddr(code);
++  InterpretInsn(&state_);
+   EXPECT_HALF_CLEAN(state_, 0, 0x4000);  // 2.0h
+ }
+ // Narrow with RNE rounding: 1.5f is exactly representable in FP16 (0x3E00).
+diff --git a/interpreter/arm64/interpreter.h b/interpreter/arm64/interpreter.h
+index ca9b4a2e..3432b4e4 100644
+--- a/interpreter/arm64/interpreter.h
++++ b/interpreter/arm64/interpreter.h
+@@ -3473,12 +3473,12 @@ class Interpreter {
+           float result = static_cast<float>(static_cast<double>(int_val) / scale);
+           memcpy(&state_->cpu.v[args.rd], &result, 4);
+         } else if (args.ftype == 0b11) {
+-          // int / 2^fbits in the FP32 domain, then RNE narrow to fp16. The
++          // int / 2^fbits in the FP32 domain, then FPCR-directed narrow. The
+           // 2^-fbits scale is an exact power-of-two float (biases the exponent
+           // only). Was previously mis-handled as FP64 (silent 8-byte write).
+           uint32_t sb = static_cast<uint32_t>(127u - args.fbits) << 23;  // 2^-fbits
+           float sf; memcpy(&sf, &sb, 4);
+-          uint16_t h = FpSingleToHalfRN(static_cast<float>(int_val) * sf);
++          uint16_t h = FpSingleToHalf(static_cast<float>(int_val) * sf);
+           memcpy(&state_->cpu.v[args.rd], &h, 2);
+         } else {
+           double result = static_cast<double>(int_val) / scale;
+@@ -3501,7 +3501,7 @@ class Interpreter {
+         } else if (args.ftype == 0b11) {
+           uint32_t sb = static_cast<uint32_t>(127u - args.fbits) << 23;  // 2^-fbits
+           float sf; memcpy(&sf, &sb, 4);
+-          uint16_t h = FpSingleToHalfRN(static_cast<float>(uint_val) * sf);
++          uint16_t h = FpSingleToHalf(static_cast<float>(uint_val) * sf);
+           memcpy(&state_->cpu.v[args.rd], &h, 2);
+         } else {
+           double result = static_cast<double>(uint_val) / scale;
+@@ -3768,7 +3768,7 @@ class Interpreter {
+       } else if (args.ftype == 0b11) {
+         // int -> FP32 (RNE), then narrow FP32 -> fp16 (RNE); matches the JIT's
+         // CVTSI2SS + VCVTPS2PH and ARM's default rounding.
+-        uint16_t h = FpSingleToHalfRN(static_cast<float>(ival));
++        uint16_t h = FpSingleToHalf(static_cast<float>(ival));
+         memcpy(&state_->cpu.v[args.rd], &h, 2);
+       } else { Undefined(); }
+       return;
+@@ -3787,7 +3787,7 @@ class Interpreter {
+         double d = static_cast<double>(uval);
+         memcpy(&state_->cpu.v[args.rd], &d, 8);
+       } else if (args.ftype == 0b11) {
+-        uint16_t h = FpSingleToHalfRN(static_cast<float>(uval));
++        uint16_t h = FpSingleToHalf(static_cast<float>(uval));
+         memcpy(&state_->cpu.v[args.rd], &h, 2);
+       } else { Undefined(); }
+       return;
+@@ -5433,16 +5433,14 @@ class Interpreter {
+           memcpy(&state_->cpu.v[args.rd], &d, 8);
+           return;
+         }
+-        case 0b000111: {  // FCVT Hd, Sn (single -> half) - approximate
+-          // Store as half-precision using truncation to 16-bit float.
+-          // For simplicity, store the lower 16 bits of the float representation.
++        case 0b000111: {  // FCVT Hd, Sn (single -> half)
+           uint16_t half = FpSingleToHalf(src);
+           state_->cpu.v[args.rd] = 0;
+           memcpy(&state_->cpu.v[args.rd], &half, 2);
+           return;
+         }
+         case 0b001000:  // FRINTN (round to nearest, ties to even)
+-          result = std::nearbyint(src);
++          result = RoundNearestEven(src);
+           break;
+         case 0b001001:  // FRINTP (round toward +inf)
+           result = std::ceil(src);
+@@ -5456,11 +5454,11 @@ class Interpreter {
+         case 0b001100:  // FRINTA (round to nearest, ties away from zero)
+           result = std::round(src);
+           break;
+-        case 0b001110:  // FRINTX (round to nearest, exact, signal inexact)
++        case 0b001110:  // FRINTX (FPCR rounding, signal inexact)
+           result = std::rint(src);
+           break;
+         case 0b001111:  // FRINTI (round using FPCR rounding mode)
+-          result = std::rint(src);
++          result = std::nearbyint(src);
+           break;
+         // FRINTTS scalar (FP32).
+         case 0b010000:  // FRINT32Z
+@@ -5504,9 +5502,8 @@ class Interpreter {
+           memcpy(&state_->cpu.v[args.rd], &f, 4);
+           return;
+         }
+-        case 0b000111: {  // FCVT Hd, Dn (double -> half) - approximate
+-          float f = static_cast<float>(src);
+-          uint16_t half = FpSingleToHalf(f);
++        case 0b000111: {  // FCVT Hd, Dn (double -> half, without double rounding)
++          uint16_t half = FpDoubleToHalf(src);
+           state_->cpu.v[args.rd] = 0;
+           memcpy(&state_->cpu.v[args.rd], &half, 2);
+           return;
+@@ -5523,7 +5520,7 @@ class Interpreter {
+           return;
+         }
+         case 0b001000:  // FRINTN
+-          result = std::nearbyint(src);
++          result = RoundNearestEven(src);
+           break;
+         case 0b001001:  // FRINTP
+           result = std::ceil(src);
+@@ -5541,7 +5538,7 @@ class Interpreter {
+           result = std::rint(src);
+           break;
+         case 0b001111:  // FRINTI
+-          result = std::rint(src);
++          result = std::nearbyint(src);
+           break;
+         // FRINTTS scalar (FP64).
+         case 0b010000:  // FRINT32Z
+@@ -5599,7 +5596,7 @@ class Interpreter {
+         }
+         case 0b001000: {  // FRINTN
+           float f = FpHalfToSingle(bits);
+-          result_bits = FpSingleToHalf(std::nearbyint(f));
++          result_bits = FpSingleToHalf(RoundNearestEven(f));
+           break;
+         }
+         case 0b001001: {  // FRINTP
+@@ -5629,7 +5626,7 @@ class Interpreter {
+         }
+         case 0b001111: {  // FRINTI
+           float f = FpHalfToSingle(bits);
+-          result_bits = FpSingleToHalf(std::rint(f));
++          result_bits = FpSingleToHalf(std::nearbyint(f));
+           break;
+         }
+         default:
+@@ -7676,9 +7673,7 @@ class Interpreter {
+       // Per-lane round-to-integral-FP-value with mode selected by opcode.
+       // FRINTN ties-to-even, FRINTA ties-away, FRINTM toward -inf,
+       // FRINTP toward +inf, FRINTZ toward zero, FRINTX/FRINTI use the
+-      // current FPCR rounding mode (we treat both as nearbyint, which on
+-      // x86_64 with default FE_TONEAREST is round-half-to-even — matching
+-      // the ARM default).
++      // current FPCR rounding mode, reflected in the host MXCSR.
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV:
+@@ -7690,7 +7685,7 @@ class Interpreter {
+           if (x != x) return x;  // NaN propagates
+           switch (args.opcode) {
+             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
+-              return nearbyintf(x);    // ties-to-even (default FE_TONEAREST)
++              return RoundNearestEven(x);
+             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV:
+               return roundf(x);        // ties-away-from-zero
+             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV:
+@@ -7700,8 +7695,9 @@ class Interpreter {
+             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV:
+               return truncf(x);
+             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintxV:
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV:
+               return rintf(x);         // current FPCR rounding mode
++            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV:
++              return nearbyintf(x);   // same rounding, without inexact
+             default:
+               return 0.0f;
+           }
+@@ -7723,7 +7719,7 @@ class Interpreter {
+           if (x != x) return x;
+           switch (args.opcode) {
+             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
+-              return nearbyint(x);
++              return RoundNearestEven(x);
+             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV:
+               return round(x);
+             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV:
+@@ -7733,8 +7729,9 @@ class Interpreter {
+             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV:
+               return trunc(x);
+             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintxV:
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV:
+               return rint(x);
++            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV:
++              return nearbyint(x);
+             default:
+               return 0.0;
+           }
+@@ -8132,17 +8129,15 @@ class Interpreter {
+             memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 4, &f, 4);
+           }
+         } else if (args.size == 0b00) {
+-          // FP32 -> FP16 narrow (4 lanes), round-to-nearest-even (the _Float16
+-          // conversion matches the JIT's VCVTPS2PH imm8=0). FCVTN2 (Q=1) writes
++          // FP32 -> FP16 narrow (4 lanes), using FPCR.RMode. A C++ _Float16
++          // cast can hard-code nearest-even. FCVTN2 (Q=1) writes
+           // the high 64 bits and preserves the low half.
+           result = args.q ? state_->cpu.v[args.rd] : static_cast<__uint128_t>(0);
+           uint8_t dst_off = args.q ? 8 : 0;
+           for (uint8_t i = 0; i < 4; i++) {
+             float f;
+             memcpy(&f, reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
+-            _Float16 hf = static_cast<_Float16>(f);
+-            uint16_t h;
+-            memcpy(&h, &hf, 2);
++            uint16_t h = FpSingleToHalf(f);
+             memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 2, &h, 2);
+           }
+         } else {
+@@ -10162,76 +10157,64 @@ class Interpreter {
+   // SIMD helpers.
+   //
+ 
+-  // Half-precision float conversion helpers (IEEE 754 binary16).
+-  static uint16_t FpSingleToHalf(float f) {
+-    uint32_t fbits;
+-    memcpy(&fbits, &f, 4);
+-    uint16_t sign = (fbits >> 16) & 0x8000;
+-    int32_t exp = ((fbits >> 23) & 0xFF) - 127;
+-    uint32_t frac = fbits & 0x7FFFFF;
+-
+-    if (exp == 128) {
+-      // Inf or NaN.
+-      return sign | 0x7C00 | (frac ? (frac >> 13) | 1 : 0);
+-    }
+-    if (exp > 15) {
+-      // Overflow -> infinity.
+-      return sign | 0x7C00;
++  // FRINTN has a fixed rounding mode, independent of FPCR/MXCSR. All finite
++  // operations here are exact: below 2^digits the integral part and increment
++  // are representable, and subtraction from floor(|x|) is exact. Preserve -0.
++  template <typename T>
++  static T RoundNearestEven(T x) {
++    T magnitude = std::fabs(x);
++    if (!(magnitude < std::ldexp(T{1}, std::numeric_limits<T>::digits))) {
++      return x;  // Already integral, infinity or NaN.
+     }
+-    if (exp < -24) {
+-      // Underflow -> zero.
+-      return sign;
++    T integral = std::floor(magnitude);
++    T fraction = magnitude - integral;
++    if (fraction > T{0.5} ||
++        (fraction == T{0.5} && (static_cast<uint64_t>(integral) & 1))) {
++      integral += T{1};
+     }
+-    if (exp < -14) {
+-      // Denormalized half-precision.
+-      frac = (frac | 0x800000) >> (-exp - 14 + 13);
+-      return sign | static_cast<uint16_t>(frac);
+-    }
+-    return sign | static_cast<uint16_t>((exp + 15) << 10) | static_cast<uint16_t>(frac >> 13);
+-  }
+-
+-  // FP32 -> FP16 round-to-nearest-even. Distinct from FpSingleToHalf above,
+-  // which truncates (round-toward-zero). This matches x86 VCVTPS2PH imm=0 and
+-  // ARM's default FPCR rounding, so int->fp16 conversions (SCVTF/UCVTF, ftype=11)
+-  // agree with the JIT lowering. Verified bit-identical to hardware F16C over the
+-  // entire 2^32 FP32 space. The rounding carry is allowed to propagate from the
+-  // mantissa into the exponent naturally (an overflow to exponent 0x1F yields the
+-  // +/-Inf pattern), which is why no explicit post-round overflow fix is needed.
+-  static uint16_t FpSingleToHalfRN(float f) {
+-    uint32_t x;
+-    memcpy(&x, &f, 4);
+-    uint32_t sign = (x >> 16) & 0x8000u;
+-    uint32_t e = (x >> 23) & 0xFF;
+-    uint32_t m = x & 0x7FFFFFu;
+-    if (e == 255) {  // Inf / NaN
+-      return static_cast<uint16_t>(m ? (sign | 0x7E00u | (m >> 13)) : (sign | 0x7C00u));
+-    }
+-    int32_t big_e = static_cast<int32_t>(e) - 127 + 15;  // rebiased fp16 exponent
+-    if (big_e >= 0x1F) {
+-      return static_cast<uint16_t>(sign | 0x7C00u);  // overflow -> Inf
+-    }
+-    if (big_e <= 0) {  // subnormal fp16 or zero
+-      if (big_e < -10) {
+-        return static_cast<uint16_t>(sign);  // too small -> +/-0
+-      }
+-      m |= 0x800000u;
+-      int shift = 14 - big_e;
+-      uint32_t half = 1u << (shift - 1);
+-      uint32_t frac = m >> shift;
+-      uint32_t rem = m & ((1u << shift) - 1);
+-      if (rem > half || (rem == half && (frac & 1))) {
+-        frac++;  // carry into the exponent bit -> smallest normal, which is correct
+-      }
+-      return static_cast<uint16_t>(sign | frac);
+-    }
+-    uint32_t half = 1u << 12;
+-    uint32_t frac = m >> 13;
+-    uint32_t rem = m & 0x1FFFu;
+-    uint16_t out = static_cast<uint16_t>((static_cast<uint32_t>(big_e) << 10) | frac);
+-    if (rem > half || (rem == half && (frac & 1))) {
+-      out++;  // carry propagates into the exponent (0x1F,0 == Inf) automatically
+-    }
+-    return static_cast<uint16_t>(sign | out);
++    return std::copysign(integral, x);
++  }
++
++  // IEEE binary64 -> binary16, rounded once using FPCR.RMode. Integer bit
++  // arithmetic avoids an intermediate FP32 tie and the host rounding mode.
++  // A promoted FP32 is exact, so this also serves all FP32 -> FP16 callers.
++  uint16_t FpDoubleToHalf(double value) {
++    uint64_t bits;
++    memcpy(&bits, &value, sizeof(bits));
++    const uint16_t sign = (bits >> 48) & 0x8000;
++    const uint32_t exponent = (bits >> 52) & 0x7ff;
++    const uint64_t fraction = bits & ((uint64_t{1} << 52) - 1);
++    if (exponent == 0x7ff) {
++      return sign | 0x7c00 | (fraction ? 0x200 | (fraction >> 42) : 0);
++    }
++    if (exponent == 0 && fraction == 0) return sign;
++
++    const uint32_t mode = (state_->cpu.cached_fpcr >> 22) & 3;
++    const bool away = (mode == 1 && !sign) || (mode == 2 && sign);
++    const auto overflow = [&]() -> uint16_t {
++      return sign | ((mode == 0 || away) ? 0x7c00 : 0x7bff);
++    };
++    const int exp = exponent ? static_cast<int>(exponent) - 1023 : -1022;
++    if (exp > 15) return overflow();
++    const uint64_t significand = fraction | (exponent ? uint64_t{1} << 52 : 0);
++    const int shift = exp < -14 ? 28 - exp : 42;
++    uint64_t retained = shift < 64 ? significand >> shift : 0;
++    const uint64_t remainder = shift < 64
++        ? significand & ((uint64_t{1} << shift) - 1) : significand;
++    bool increment = away && remainder != 0;
++    if (mode == 0 && shift < 64) {
++      const uint64_t midpoint = uint64_t{1} << (shift - 1);
++      increment = remainder > midpoint || (remainder == midpoint && (retained & 1));
++    }
++    retained += increment;
++    // Include the retained implicit bit; carries naturally cross exponent
++    // and subnormal boundaries. A rounded overflow is handled by the mode.
++    uint32_t result = exp < -14 ? retained : ((exp + 14) << 10) + retained;
++    return result >= 0x7c00 ? overflow() : sign | result;
++  }
++
++  uint16_t FpSingleToHalf(float value) {
++    return FpDoubleToHalf(static_cast<double>(value));
+   }
+ 
+   // FMULX scalar semantics, parameterized by FP type.  Same as a * b except
+diff --git a/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 0303a6f9..f76dd708 100644
+--- a/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -37,6 +37,7 @@
+ #include "berberis/runtime_primitives/platform.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
++#include "berberis/test_utils/arm64_fp_rounding.h"
+ 
+ namespace berberis {
+ 
+@@ -435,10 +436,78 @@ class Arm64LiteTranslateRegionTest : public ::testing::Test {
+     InterpretInsn(&state_);
+   }
+ 
++  bool RunRoundingInstruction(uint32_t insn, bool fallback, bool jit) {
++    if (jit) {
++      uint32_t code[] = {insn};
++      bool translated = Run(code, ToGuestAddr(code) + sizeof(code));
++      if (!fallback) return translated;
++      EXPECT_FALSE(translated) << "FP64 -> FP16 must avoid the FP32 intermediate";
++      if (translated) return false;
++    }
++    Interpret(insn);
++    return true;
++  }
++
+  protected:
+   ThreadState state_{};
+ };
+ 
++TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionHalfConversionsInterpreter) {
++  fp_rounding_test::HalfConversions(state_, [&](uint32_t insn, bool fallback) {
++    return RunRoundingInstruction(insn, fallback, false);
++  });
++}
++TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionHalfIntegerConversionsInterpreter) {
++  fp_rounding_test::ScopedFpcr fpcr(state_);
++  // SCVTF/UCVTF H0,W1, with and without one fractional bit. Both tiers
++  // already decline these forms, so test their interpreter destination.
++  for (unsigned mode = 0; mode < 4; ++mode) {
++    for (bool negative : {false, true}) {
++      for (bool scaled : {false, true}) {
++        for (bool is_unsigned : {false, true}) {
++          if (negative && is_unsigned) continue;
++          fpcr.Set(mode);
++          int value = scaled ? 4098 : 2049;
++          state_.cpu.x[1] = negative ? -value : value;
++          Interpret((scaled ? 0x1ec2fc20 : 0x1ee20020) | (is_unsigned ? 1u << 16 : 0));
++          // Midpoint 2049: even/down/zero -> 2048; up -> 2050 (sign-adjusted).
++          bool away = (mode == 1 && !negative) || (mode == 2 && negative);
++          fp_rounding_test::ExpectLanes(state_, static_cast<uint16_t>(
++              (away ? 0x6801 : 0x6800) | (negative ? 0x8000 : 0)), 1);
++        }
++      }
++    }
++  }
++}
++TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionHalfConversionsLite) {
++  if (!host_platform::kHasF16C) GTEST_SKIP() << "F16C required";
++  fp_rounding_test::HalfConversions(state_, [&](uint32_t insn, bool fallback) {
++    return RunRoundingInstruction(insn, fallback, true);
++  });
++}
++TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionFrintInterpreter) {
++  fp_rounding_test::Frint(state_, [&](uint32_t insn, bool fallback) {
++    return RunRoundingInstruction(insn, fallback, false);
++  });
++}
++TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionFrintLite) {
++  if (!host_platform::kHasF16C) GTEST_SKIP() << "F16C required";
++  fp_rounding_test::Frint(state_, [&](uint32_t insn, bool fallback) {
++    return RunRoundingInstruction(insn, fallback, true);
++  });
++}
++TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionHalfArithmeticInterpreter) {
++  fp_rounding_test::HalfArithmetic(state_, [&](uint32_t insn, bool fallback) {
++    return RunRoundingInstruction(insn, fallback, false);
++  });
++}
++TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionHalfArithmeticLite) {
++  if (!host_platform::kHasF16C) GTEST_SKIP() << "F16C required";
++  fp_rounding_test::HalfArithmetic(state_, [&](uint32_t insn, bool fallback) {
++    return RunRoundingInstruction(insn, fallback, true);
++  });
++}
++
+ // Interpreter-vs-EXPECTED for the NEON structured load/store family (LD1-4 /
+ // ST1-4, multi-register interleaved and single-lane + replicate). Skia's glyph
+ // blitter and pixel-format conversion lean heavily on these to de/interleave
+diff --git a/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc b/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+index 455ee32b..dfc93306 100644
+--- a/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
++++ b/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+@@ -41,24 +41,19 @@
+     //   FCVT between precisions : interpreter (different dst layouts).
+     //
+     // ROUNDSS / ROUNDSD imm[3:0]:
+-    //   bit 3   : SAE (suppress all FP exceptions)
+-    //   bit 2   : 1 -> route rounding through MXCSR.RC (NEVER set here;
+-    //             Berberis doesn't sync MXCSR.RC with guest FPCR.RMode)
++    //   bit 3   : suppress precision (inexact) exception
++    //   bit 2   : 1 -> use MXCSR.RC, synchronized with guest FPCR.RMode
+     //   bits[1:0] : rounding mode when bit 2 == 0:
+     //     00 = RNE (FRINTN)
+     //     01 = -inf (FRINTM)
+     //     10 = +inf (FRINTP)
+     //     11 = zero (FRINTZ)
+-    //   FRINTX uses current FPCR (assume default RNE) and signals Inexact
+-    //     -> imm 0x00.
+-    //   FRINTI uses current FPCR without raising Inexact -> imm 0x08
+-    //     (SAE + RNE).  Berberis doesn't track FPSR yet, so the SAE bit
+-    //     is documentary; setting it keeps the lowering spec-faithful.
++    //   FRINTX uses current FPCR and signals Inexact -> imm 0x04.
++    //   FRINTI uses current FPCR without raising Inexact -> imm 0x0c.
+     //
+     // The F16C round-trip is exact for FP16 FSQRT / FRINT* because
+     // binary32's 24-bit mantissa fully covers a single-rounding narrowing
+-    // from any FP16 unary result; the only rounding is at VCVTPS2PH (RNE,
+-    // matching ARM default FPCR.RMode=0).
++    // from any FP16 unary result. VCVTPS2PH uses the guest rounding mode.
+ 
+     int32_t src_offset = VRegOffset(args.rn);
+     int32_t dst_offset = VRegOffset(args.rd);
+@@ -150,7 +145,7 @@
+         as_.Vcvtph2ps(xmm_val, xmm_val);
+         as_.Addss(xmm_val, xmm_half);
+         as_.Roundss(xmm_val, xmm_val, int8_t{0x03});  // truncate toward 0
+-        as_.Vcvtps2ph(xmm_val, xmm_val, int8_t{0});
++        as_.Vcvtps2ph(xmm_val, xmm_val, int8_t{4});
+         as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_val);
+         return;
+       }
+@@ -163,8 +158,8 @@
+         case 0b001001: round_imm = 0x02; break;     // FRINTP
+         case 0b001010: round_imm = 0x01; break;     // FRINTM
+         case 0b001011: round_imm = 0x03; break;     // FRINTZ
+-        case 0b001110: round_imm = 0x00; break;     // FRINTX
+-        case 0b001111: round_imm = 0x08; break;     // FRINTI
++        case 0b001110: round_imm = 0x04; break;     // FRINTX
++        case 0b001111: round_imm = 0x0c; break;     // FRINTI
+         default:
+           // Unknown FP16 unary opcode -> interpreter.
+           success_ = false;
+@@ -181,7 +176,7 @@
+       } else {
+         as_.Roundss(xmm, xmm, round_imm);
+       }
+-      as_.Vcvtps2ph(xmm, xmm, int8_t{0});
++      as_.Vcvtps2ph(xmm, xmm, int8_t{4});
+       as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm);
+       return;
+     }
+@@ -263,23 +258,16 @@
+       as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_dst);
+       return;
+     }
+-    // FCVT Hd, Sn / FCVT Hd, Dn — narrow to half.  Needs F16C for VCVTPS2PH.
+-    // For FP64 source, first narrow double->single via CVTSD2SS into a
+-    // zeroed XMM, then VCVTPS2PH narrows single->half and zeroes upper 64.
++    // FCVT Hd, Sn — narrow to half using guest rounding. F16C cannot narrow
++    // FP64 directly: FP64 -> FP32 -> FP16 introduces double rounding near
++    // half midpoints. Leave FCVT Hd,Dn to the exact interpreter conversion.
+     if (args.opcode == 0b000111) {
+-      if (!host_platform::kHasF16C) { success_ = false; return; }
++      if (is_double || !host_platform::kHasF16C) { success_ = false; return; }
+       SimdRegister xmm_src = AllocTempSimdReg();
+       SimdRegister xmm_dst = AllocTempSimdReg();
+       if (!success()) { return; }
+-      if (is_double) {
+-        as_.Movsd(xmm_src, {.base = Assembler::rbp, .disp = src_offset});
+-        as_.Pxor(xmm_dst, xmm_dst);
+-        as_.Cvtsd2ss(xmm_dst, xmm_src);            // single in xmm_dst lane 0
+-        as_.Vcvtps2ph(xmm_dst, xmm_dst, int8_t{0}); // half in xmm_dst lane 0
+-      } else {
+-        as_.Movss(xmm_src, {.base = Assembler::rbp, .disp = src_offset});
+-        as_.Vcvtps2ph(xmm_dst, xmm_src, int8_t{0}); // half in xmm_dst lane 0
+-      }
++      as_.Movss(xmm_src, {.base = Assembler::rbp, .disp = src_offset});
++      as_.Vcvtps2ph(xmm_dst, xmm_src, int8_t{4}); // MXCSR rounding
+       as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_dst);
+       return;
+     }
+@@ -437,8 +425,8 @@
+       case 0b001001: round_imm = 0x02; break;     // FRINTP
+       case 0b001010: round_imm = 0x01; break;     // FRINTM
+       case 0b001011: round_imm = 0x03; break;     // FRINTZ
+-      case 0b001110: round_imm = 0x00; break;     // FRINTX
+-      case 0b001111: round_imm = 0x08; break;     // FRINTI
++      case 0b001110: round_imm = 0x04; break;     // FRINTX
++      case 0b001111: round_imm = 0x0c; break;     // FRINTI
+       default:
+         // Unknown FP unary opcode -> interpreter.
+         success_ = false;
+@@ -485,12 +473,12 @@
+   //   PINSRW [src] -> XMM lane0       (load the 16-bit half, upper lanes zero)
+   //   VCVTPH2PS XMM, XMM              (widen 4 halves->4 singles; lanes 1-3 are zero)
+   //   <op>SS    XMM, XMM              (perform the binary op in single precision)
+-  //   VCVTPS2PH XMM, XMM, imm=0       (narrow back, RNE, ignore MXCSR)
++  //   VCVTPS2PH XMM, XMM, imm=4       (narrow back using guest FPCR via MXCSR)
+   //   MOVDQU [dst], XMM               (store 128 bits: result in low 16, rest zero)
+   //
+   // The round-trip is exact for FADD/FSUB/FMUL/FDIV because binary32's 24-bit
+   // mantissa fully covers a single-rounding narrowing from any FP16 op result.
+-  // RNE matches the ARM default rounding mode (FPCR.RMode=0, ties-to-even).
++  // Both the arithmetic and narrowing follow the guest FPCR rounding mode.
+   // F16C is part of the IvyBridge+ baseline; bail to interpreter if absent.
+   void FpDataProc2(const Decoder::FpDataProc2Args& args) {
+     // Only handle single (ftype=00), double (ftype=01), and half (ftype=11).
+@@ -642,11 +630,11 @@
+     }
+ 
+     if (is_half) {
+-      // Narrow FP32 result -> FP16 with RNE (imm=0). VCVTPS2PH zeroes the upper
++      // Narrow FP32 result -> FP16 using MXCSR (imm=4). VCVTPS2PH zeroes the upper
+       // 64 bits of the XMM dest; lanes 1-3 of the FP32 are zero so the FP16
+       // lanes 1-3 are also zero. Storing all 128 bits gives the correct guest
+       // register layout: result in low 16, rest zero.
+-      as_.Vcvtps2ph(xmm_n, xmm_n, int8_t{0});
++      as_.Vcvtps2ph(xmm_n, xmm_n, int8_t{4});
+       as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_n);
+       return;
+     }
+@@ -961,4 +949,3 @@
+     static const uint32_t* const kRsqrte = BuildUnsignedEstimateTable(true);
+     return is_rsqrt ? kRsqrte : kRecpe;
+   }
+-
+diff --git a/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc b/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
+index 68766e1d..3d589fc8 100644
+--- a/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
++++ b/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
+@@ -570,7 +570,7 @@
+       // = 0.  Storing the full 128 bits gives the correct Hd layout
+       // (result in bits[15:0], all other bits zero).
+       as_.Vcvtpd2ps(xmm_a, xmm_a);
+-      as_.Vcvtps2ph(xmm_a, xmm_a, int8_t{0});
++      as_.Vcvtps2ph(xmm_a, xmm_a, int8_t{4});
+       as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_a);
+       return;
+     }
+diff --git a/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc b/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+index 0407a6b4..9b935694 100644
+--- a/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
++++ b/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+@@ -162,7 +162,7 @@
+         SimdRegister xmm_res = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
+                                               xmm_d_fp16, xmm_sign_fp16,
+                                               xmm_lane_fp16);
+-        as_.Vcvtps2ph(xmm_res, xmm_res, int8_t{0});
++        as_.Vcvtps2ph(xmm_res, xmm_res, int8_t{4});
+         // Vcvtps2ph(xmm,xmm,0) auto-zeroes the upper 64 bits.
+         as_.Movdqu({.base = Assembler::rbp, .disp = dst_off_fp16}, xmm_res);
+       } else {
+@@ -179,7 +179,7 @@
+         SimdRegister xmm_res1 = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
+                                                xmm_d_fp16, xmm_sign_fp16,
+                                                xmm_lane_fp16);
+-        as_.Vcvtps2ph(xmm_res1, xmm_res1, int8_t{0});
++        as_.Vcvtps2ph(xmm_res1, xmm_res1, int8_t{4});
+         as_.Movdqa(xmm_lo_save_fp16, xmm_res1);
+ 
+         // Pass 2 (high 4 FP16 lanes): re-read each operand at +8.
+@@ -194,7 +194,7 @@
+         SimdRegister xmm_res2 = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
+                                                xmm_d_fp16, xmm_sign_fp16,
+                                                xmm_lane_fp16);
+-        as_.Vcvtps2ph(xmm_res2, xmm_res2, int8_t{0});
++        as_.Vcvtps2ph(xmm_res2, xmm_res2, int8_t{4});
+         as_.Pslldq(xmm_res2, int8_t{8});
+         as_.Por(xmm_res2, xmm_lo_save_fp16);
+         as_.Movdqu({.base = Assembler::rbp, .disp = dst_off_fp16}, xmm_res2);
+@@ -490,7 +490,7 @@
+         SimdRegister xmm_res = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
+                                               xmm_d_fp16, xmm_sign_fp16,
+                                               xmm_lane_fp16);
+-        as_.Vcvtps2ph(xmm_res, xmm_res, int8_t{0});
++        as_.Vcvtps2ph(xmm_res, xmm_res, int8_t{4});
+         as_.Movdqu({.base = Assembler::rbp, .disp = dst_off_fp16}, xmm_res);
+       } else {
+         // .8H indexed: 4 output pairs (lanes 0..7). Two passes.
+@@ -504,7 +504,7 @@
+         SimdRegister xmm_res1 = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
+                                                xmm_d_fp16, xmm_sign_fp16,
+                                                xmm_lane_fp16);
+-        as_.Vcvtps2ph(xmm_res1, xmm_res1, int8_t{0});
++        as_.Vcvtps2ph(xmm_res1, xmm_res1, int8_t{4});
+         as_.Movdqa(xmm_lo_save_fp16, xmm_res1);
+ 
+         as_.Movq(xmm_n_fp16, {.base = Assembler::rbp, .disp = src_n_off_fp16 + 8});
+@@ -517,7 +517,7 @@
+         SimdRegister xmm_res2 = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
+                                                xmm_d_fp16, xmm_sign_fp16,
+                                                xmm_lane_fp16);
+-        as_.Vcvtps2ph(xmm_res2, xmm_res2, int8_t{0});
++        as_.Vcvtps2ph(xmm_res2, xmm_res2, int8_t{4});
+         as_.Pslldq(xmm_res2, int8_t{8});
+         as_.Por(xmm_res2, xmm_lo_save_fp16);
+         as_.Movdqu({.base = Assembler::rbp, .disp = dst_off_fp16}, xmm_res2);
+diff --git a/lite_translator/arm64_to_x86_64/lite_translator_simd_indexed.inc b/lite_translator/arm64_to_x86_64/lite_translator_simd_indexed.inc
+index 4d183ff2..1c562153 100644
+--- a/lite_translator/arm64_to_x86_64/lite_translator_simd_indexed.inc
++++ b/lite_translator/arm64_to_x86_64/lite_translator_simd_indexed.inc
+@@ -1067,7 +1067,7 @@
+           as_.Movq(xn_f32, {.base = Assembler::rbp, .disp = vn_off});
+           as_.Vcvtph2ps(xn_f32, xn_f32);
+           as_.Mulps(xn_f32, xm_f32);
+-          as_.Vcvtps2ph(xres, xn_f32, int8_t{0});
++          as_.Vcvtps2ph(xres, xn_f32, int8_t{4});
+           // Vcvtps2ph auto-zeroes upper 64 bits.
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xres);
+         } else {
+@@ -1077,12 +1077,12 @@
+           as_.Movq(xn_f32, {.base = Assembler::rbp, .disp = vn_off});
+           as_.Vcvtph2ps(xn_f32, xn_f32);
+           as_.Mulps(xn_f32, xm_f32);
+-          as_.Vcvtps2ph(xlo, xn_f32, int8_t{0});
++          as_.Vcvtps2ph(xlo, xn_f32, int8_t{4});
+           as_.Movdqu(xn_hi, {.base = Assembler::rbp, .disp = vn_off});
+           as_.Psrldq(xn_hi, int8_t{8});
+           as_.Vcvtph2ps(xn_f32, xn_hi);
+           as_.Mulps(xn_f32, xm_f32);
+-          as_.Vcvtps2ph(xres, xn_f32, int8_t{0});
++          as_.Vcvtps2ph(xres, xn_f32, int8_t{4});
+           as_.Pslldq(xres, int8_t{8});
+           as_.Por(xlo, xres);
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
+@@ -1138,7 +1138,7 @@
+         as_.Movq(xd_f32, {.base = Assembler::rbp, .disp = vd_off});
+         as_.Vcvtph2ps(xd_f32, xd_f32);
+         emit_quad();
+-        as_.Vcvtps2ph(xres, xres, int8_t{0});
++        as_.Vcvtps2ph(xres, xres, int8_t{4});
+         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xres);
+       } else {
+         // .8H — low quad + high quad, recombine via Pslldq + Por.
+@@ -1147,7 +1147,7 @@
+         as_.Movq(xd_f32, {.base = Assembler::rbp, .disp = vd_off});
+         as_.Vcvtph2ps(xd_f32, xd_f32);
+         emit_quad();
+-        as_.Vcvtps2ph(xlo, xres, int8_t{0});
++        as_.Vcvtps2ph(xlo, xres, int8_t{4});
+ 
+         as_.Movdqu(xn_f32, {.base = Assembler::rbp, .disp = vn_off});
+         as_.Psrldq(xn_f32, int8_t{8});
+@@ -1156,7 +1156,7 @@
+         as_.Psrldq(xd_f32, int8_t{8});
+         as_.Vcvtph2ps(xd_f32, xd_f32);
+         emit_quad();
+-        as_.Vcvtps2ph(xres, xres, int8_t{0});
++        as_.Vcvtps2ph(xres, xres, int8_t{4});
+ 
+         as_.Pslldq(xres, int8_t{8});
+         as_.Por(xlo, xres);
+@@ -1548,7 +1548,7 @@
+       // FMULX's PSLLD/Pcmpeqd-with-itself/Pand all leave dword lanes 1..3
+       // at zero, and Mulss/Vcvtpd2ps only write lane 0).  Word lanes 1..7
+       // of the narrowed xmm_result are therefore 0.
+-      as_.Vcvtps2ph(xmm_result, xmm_result, int8_t{0});
++      as_.Vcvtps2ph(xmm_result, xmm_result, int8_t{4});
+       as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_result);
+       return;
+     }
+diff --git a/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc b/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc
+index 29223b8b..7ad1c5b1 100644
+--- a/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc
++++ b/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc
+@@ -241,7 +241,7 @@
+     // destination xmm, so a full 128-bit Movdqu store delivers
+     // Vd[15:0]=result and Vd[127:16]=0.
+     if (args.is_fp16) {
+-      as_.Vcvtps2ph(xmm_a, xmm_a, int8_t{0});
++      as_.Vcvtps2ph(xmm_a, xmm_a, int8_t{4});
+       as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_a);
+     } else {
+       as_.Pxor(xmm_b, xmm_b);
+diff --git a/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc b/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
+index 6d932d4b..1af5466f 100644
+--- a/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
++++ b/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
+@@ -1837,7 +1837,7 @@
+       // word lanes 4..7 are 0 (auto-zero).  Full 128-bit Movdqu then writes
+       // Vd[15:0] = FP16 result with Vd[127:16] = 0.
+       if (args.is_fp16) {
+-        as_.Vcvtps2ph(xmm_a, xmm_a, int8_t{0});
++        as_.Vcvtps2ph(xmm_a, xmm_a, int8_t{4});
+         as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_a);
+       } else {
+         // Zero Vd above the lane, then write the scalar result at lane 0.
+@@ -2072,7 +2072,7 @@
+       // word lanes 1..3 are 0x0000.  Full 128-bit Movdqu writes Vd[15:0] =
+       // FP16 result with Vd[127:16] = 0.
+       if (args.is_fp16) {
+-        as_.Vcvtps2ph(xmm_m, xmm_m, int8_t{0});
++        as_.Vcvtps2ph(xmm_m, xmm_m, int8_t{4});
+         as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_m);
+       } else {
+         // Zero Vd above the result lane, then write the scalar lane 0.
+@@ -2175,7 +2175,7 @@
+     // result, not an FP-width mask), which auto-zeroes upper 64 bits of dst
+     // xmm; full Movdqu then writes Vd[15:0]=FP16 result, Vd[127:16]=0.
+     if (args.is_fp16) {
+-      as_.Vcvtps2ph(xmm_input_unord, xmm_input_unord, int8_t{0});
++      as_.Vcvtps2ph(xmm_input_unord, xmm_input_unord, int8_t{4});
+       as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_input_unord);
+     } else {
+       as_.Pxor(xmm_two, xmm_two);
+diff --git a/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index ac1d1777..0aa775d3 100644
+--- a/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -1503,7 +1503,7 @@
+           as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
+           as_.Vcvtph2ps(xm, xm);
+           fp_op(xn, xm);
+-          as_.Vcvtps2ph(xn, xn, int8_t{0});
++          as_.Vcvtps2ph(xn, xn, int8_t{4});
+           // Vcvtps2ph auto-zeroes upper 64 bits.
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+         } else {
+@@ -1523,8 +1523,8 @@
+           as_.Vcvtph2ps(xm_hi, xm_hi);
+           fp_op(xn, xm);
+           fp_op(xn_hi, xm_hi);
+-          as_.Vcvtps2ph(xn, xn, int8_t{0});
+-          as_.Vcvtps2ph(xn_hi, xn_hi, int8_t{0});
++          as_.Vcvtps2ph(xn, xn, int8_t{4});
++          as_.Vcvtps2ph(xn_hi, xn_hi, int8_t{4});
+           as_.Pslldq(xn_hi, int8_t{8});
+           as_.Por(xn, xn_hi);
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+@@ -1580,7 +1580,7 @@
+           as_.Vcvtph2ps(xm, xm);
+           as_.Subps(xn, xm);
+           as_.Pand(xn, mask);
+-          as_.Vcvtps2ph(xn, xn, int8_t{0});
++          as_.Vcvtps2ph(xn, xn, int8_t{4});
+           // Vcvtps2ph auto-zeroes the upper 64 bits.
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+         } else {
+@@ -1602,8 +1602,8 @@
+           as_.Subps(xn_hi, xm_hi);
+           as_.Pand(xn, mask);
+           as_.Pand(xn_hi, mask);
+-          as_.Vcvtps2ph(xn, xn, int8_t{0});
+-          as_.Vcvtps2ph(xn_hi, xn_hi, int8_t{0});
++          as_.Vcvtps2ph(xn, xn, int8_t{4});
++          as_.Vcvtps2ph(xn_hi, xn_hi, int8_t{4});
+           as_.Pslldq(xn_hi, int8_t{8});
+           as_.Por(xn, xn_hi);
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+@@ -1956,7 +1956,7 @@
+             as_.Movdqa(xn, t_mask_a);
+           }
+           if (is_max) as_.Pxor(xn, sign_mask);
+-          as_.Vcvtps2ph(xn, xn, int8_t{0});
++          as_.Vcvtps2ph(xn, xn, int8_t{4});
+           // Vcvtps2ph auto-zeroes upper 64 bits.
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+           return;
+@@ -2041,8 +2041,8 @@
+           as_.Movdqa(xn_hi, t_mask_a);
+         }
+         if (is_max) { as_.Pxor(xn, sign_mask); as_.Pxor(xn_hi, sign_mask); }
+-        as_.Vcvtps2ph(xn, xn, int8_t{0});
+-        as_.Vcvtps2ph(xn_hi, xn_hi, int8_t{0});
++        as_.Vcvtps2ph(xn, xn, int8_t{4});
++        as_.Vcvtps2ph(xn_hi, xn_hi, int8_t{4});
+         as_.Pslldq(xn_hi, int8_t{8});
+         as_.Por(xn, xn_hi);
+         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+@@ -2150,7 +2150,7 @@
+             as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
+             as_.Vcvtph2ps(xm, xm);
+             emit_pass();
+-            as_.Vcvtps2ph(xiu, xiu, int8_t{0});
++            as_.Vcvtps2ph(xiu, xiu, int8_t{4});
+             // Vcvtps2ph auto-zeroes upper 64 bits.
+             as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xiu);
+           } else {
+@@ -2161,7 +2161,7 @@
+             as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
+             as_.Vcvtph2ps(xm, xm);
+             emit_pass();
+-            as_.Vcvtps2ph(xlo, xiu, int8_t{0});
++            as_.Vcvtps2ph(xlo, xiu, int8_t{4});
+             // xlo holds 4 FP16 lanes in low 64 (lanes 0..3 of result).
+ 
+             as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
+@@ -2171,7 +2171,7 @@
+             as_.Psrldq(xm, int8_t{8});
+             as_.Vcvtph2ps(xm, xm);
+             emit_pass();
+-            as_.Vcvtps2ph(xiu, xiu, int8_t{0});
++            as_.Vcvtps2ph(xiu, xiu, int8_t{4});
+             // xiu holds 4 FP16 lanes in low 64 (lanes 4..7 of result).
+ 
+             as_.Pslldq(xiu, int8_t{8});
+@@ -2353,7 +2353,7 @@
+             as_.Movq(xd_f32, {.base = Assembler::rbp, .disp = vd_off});
+             as_.Vcvtph2ps(xd_f32, xd_f32);
+             emit_quad();
+-            as_.Vcvtps2ph(xres, xres, int8_t{0});
++            as_.Vcvtps2ph(xres, xres, int8_t{4});
+             // Vcvtps2ph auto-zeroes upper 64 bits.
+             as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xres);
+           } else {
+@@ -2368,7 +2368,7 @@
+             as_.Movq(xd_f32, {.base = Assembler::rbp, .disp = vd_off});
+             as_.Vcvtph2ps(xd_f32, xd_f32);
+             emit_quad();
+-            as_.Vcvtps2ph(xlo, xres, int8_t{0});
++            as_.Vcvtps2ph(xlo, xres, int8_t{4});
+             // xlo: 4 FP16 lanes in low 64 (lanes 0..3 of result).
+ 
+             as_.Movdqu(xn_f32, {.base = Assembler::rbp, .disp = vn_off});
+@@ -2381,7 +2381,7 @@
+             as_.Psrldq(xd_f32, int8_t{8});
+             as_.Vcvtph2ps(xd_f32, xd_f32);
+             emit_quad();
+-            as_.Vcvtps2ph(xres, xres, int8_t{0});
++            as_.Vcvtps2ph(xres, xres, int8_t{4});
+             // xres: 4 FP16 lanes in low 64 (lanes 4..7 of result).
+ 
+             as_.Pslldq(xres, int8_t{8});
+@@ -2539,7 +2539,7 @@
+             as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
+             as_.Vcvtph2ps(xm, xm);
+             emit_pass();
+-            as_.Vcvtps2ph(xmul, xmul, int8_t{0});
++            as_.Vcvtps2ph(xmul, xmul, int8_t{4});
+             // Vcvtps2ph auto-zeroes upper 64 bits.
+             as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmul);
+           } else {
+@@ -2550,7 +2550,7 @@
+             as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
+             as_.Vcvtph2ps(xm, xm);
+             emit_pass();
+-            as_.Vcvtps2ph(xlo, xmul, int8_t{0});
++            as_.Vcvtps2ph(xlo, xmul, int8_t{4});
+             // xlo has 4 FP16 lanes in low 64 bits.
+ 
+             as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
+@@ -2560,7 +2560,7 @@
+             as_.Psrldq(xm, int8_t{8});
+             as_.Vcvtph2ps(xm, xm);
+             emit_pass();
+-            as_.Vcvtps2ph(xmul, xmul, int8_t{0});
++            as_.Vcvtps2ph(xmul, xmul, int8_t{4});
+             // xmul has 4 FP16 lanes in low 64 bits.
+ 
+             as_.Pslldq(xmul, int8_t{8});
+@@ -5651,7 +5651,7 @@
+           // FP16 vector FADDP .4H / .8H via the F16C round-trip.  Widen each
+           // group of four half-lanes to FP32 with VCVTPH2PS, fold the adjacent
+           // pairs with HADDPS — whose lane order is already ARM's — and narrow
+-          // once with VCVTPS2PH imm=0 (round-to-nearest-even).
++          // with VCVTPS2PH imm=4 (guest FPCR rounding via MXCSR).
+           //
+           //   .4H (Q=0): HADDPS(widen(Vn.h[0..3]), widen(Vm.h[0..3])) yields
+           //     [n0+n1, n2+n3, m0+m1, m2+m3], the complete result.
+@@ -5687,20 +5687,20 @@
+           as_.Vcvtph2ps(xhi, xhi);
+           as_.Haddps(xlo, xhi);
+           if (!args.q) {
+-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
++            as_.Vcvtps2ph(xlo, xlo, int8_t{4});
+             // Vcvtps2ph already zeroes the upper 64 bits; no MaskLow64 needed.
+             as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
+             return;
+           }
+           // .8H: stash lanes 0..3, then fold Vm's two halves into lanes 4..7.
+-          as_.Vcvtps2ph(xacc, xlo, int8_t{0});
++          as_.Vcvtps2ph(xacc, xlo, int8_t{4});
+           as_.Movq(xlo, {.base = Assembler::rbp, .disp = vm_off});
+           as_.Vcvtph2ps(xlo, xlo);
+           as_.Movdqu(xhi, {.base = Assembler::rbp, .disp = vm_off});
+           as_.Psrldq(xhi, int8_t{8});
+           as_.Vcvtph2ps(xhi, xhi);
+           as_.Haddps(xlo, xhi);
+-          as_.Vcvtps2ph(xlo, xlo, int8_t{0});
++          as_.Vcvtps2ph(xlo, xlo, int8_t{4});
+           as_.Pslldq(xlo, int8_t{8});
+           as_.Por(xacc, xlo);
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xacc);
+@@ -5731,4 +5731,3 @@
+         return;
+     }
+   }
+-
+diff --git a/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc b/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+index a3eabbf0..64de115d 100644
+--- a/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
++++ b/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+@@ -375,10 +375,10 @@
+         if (args.size == 0b01) {
+           as_.Cvtpd2ps(xn, xn);  // 2 doubles -> 2 floats in low 64, upper zeroed
+         } else if (args.size == 0b00) {
+-          // FP32 -> FP16 narrow (4 lanes) via F16C, round-to-nearest-even
+-          // (imm8=0). Result in low 64, upper zeroed.
++          // FP32 -> FP16 narrow (4 lanes), using guest FPCR rounding through
++          // MXCSR (imm8=4). Result in low 64, upper zeroed.
+           if (!host_platform::kHasF16C) { success_ = false; return; }
+-          as_.Vcvtps2ph(xn, xn, int8_t{0});
++          as_.Vcvtps2ph(xn, xn, int8_t{4});
+         } else {
+           success_ = false;
+           return;
+@@ -1426,7 +1426,7 @@
+       //   FRINTM  -> ROUNDPS/PD imm=1 (toward -inf, floor).
+       //   FRINTP  -> ROUNDPS/PD imm=2 (toward +inf, ceil).
+       //   FRINTZ  -> ROUNDPS/PD imm=3 (toward zero, trunc).
+-      //   FRINTX/FRINTI -> ROUNDPS/PD imm=4 (use MXCSR; default RNE matches ARM).
++      //   FRINTX/FRINTI -> imm=4/12 (MXCSR, suppressing inexact for FRINTI).
+       // SSE4.1 ROUNDPS/PD natively accepts the imm; one instruction per vector.
+       // The FP16 form (args.is_fp16) bails to the interpreter.
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
+@@ -1441,9 +1441,8 @@
+           case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV: round_imm = 0x01; break;
+           case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV: round_imm = 0x02; break;
+           case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV: round_imm = 0x03; break;
+-          // FRINTX / FRINTI follow the current FPCR rounding mode; we treat
+-          // MXCSR (default RNE) as the canonical mode.  imm=0x04 sets the
+-          // ROUND* "use MXCSR" bit.
++          case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV: round_imm = 0x0c; break;
++          // FRINTX follows guest FPCR via MXCSR and may raise inexact.
+           default: round_imm = 0x04; break;
+         }
+         if (args.is_fp16) {
+@@ -1458,7 +1457,7 @@
+             as_.Movq(xlo, {.base = Assembler::rbp, .disp = vn_off});
+             as_.Vcvtph2ps(xlo, xlo);
+             as_.Roundps(xlo, xlo, round_imm);
+-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
++            as_.Vcvtps2ph(xlo, xlo, int8_t{4});
+             // Vcvtps2ph already zeroes the upper 64 bits of xlo.
+             as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
+           } else {
+@@ -1471,8 +1470,8 @@
+             as_.Vcvtph2ps(xhi, xhi);
+             as_.Roundps(xlo, xlo, round_imm);
+             as_.Roundps(xhi, xhi, round_imm);
+-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
+-            as_.Vcvtps2ph(xhi, xhi, int8_t{0});
++            as_.Vcvtps2ph(xlo, xlo, int8_t{4});
++            as_.Vcvtps2ph(xhi, xhi, int8_t{4});
+             as_.Pslldq(xhi, int8_t{8});
+             as_.Por(xlo, xhi);
+             as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
+@@ -1543,7 +1542,7 @@
+             as_.Por(tmp, half);     // tmp = copysign(0.5, xlo)
+             as_.Addps(xlo, tmp);
+             as_.Roundps(xlo, xlo, int8_t{0x03});
+-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
++            as_.Vcvtps2ph(xlo, xlo, int8_t{4});
+             // Vcvtps2ph zeroes the upper 64 bits of xlo.
+             as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
+           } else {
+@@ -1561,14 +1560,14 @@
+             as_.Por(tmp, half);
+             as_.Addps(xlo, tmp);
+             as_.Roundps(xlo, xlo, int8_t{0x03});
+-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
++            as_.Vcvtps2ph(xlo, xlo, int8_t{4});
+             // FRINTA dance on high half; narrow.
+             as_.Movdqa(tmp, xhi);
+             as_.Pand(tmp, smask);
+             as_.Por(tmp, half);
+             as_.Addps(xhi, tmp);
+             as_.Roundps(xhi, xhi, int8_t{0x03});
+-            as_.Vcvtps2ph(xhi, xhi, int8_t{0});
++            as_.Vcvtps2ph(xhi, xhi, int8_t{4});
+             // Recombine: xhi << 8 bytes; xlo |= xhi.
+             as_.Pslldq(xhi, int8_t{8});
+             as_.Por(xlo, xhi);
+@@ -1681,7 +1680,7 @@
+       //   semantics (SQRTPS/PD propagate NaN, produce -0 for -0 input
+       //   and qNaN for negative finite input).
+       //   FP16: F16C round-trip (Vcvtph2ps widen -> SQRTPS -> Vcvtps2ph
+-      //   narrow imm=0). Per the standing rule, F16C round-trip is
++      //   narrow imm=4, honoring FPCR). Per the standing rule, F16C round-trip is
+       //   exact for FP16 unary FSQRT. The .8H form splits the upper 4
+       //   half-lanes into a second F16C round-trip (no AVX YMM path).
+       // FCVTZS V (vector FP→signed int, truncating).  Handles .2S / .4S
+@@ -2510,7 +2509,7 @@
+             as_.Movq(xlo, {.base = Assembler::rbp, .disp = vn_off});
+             as_.Vcvtph2ps(xlo, xlo);
+             as_.Sqrtps(xlo, xlo);
+-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
++            as_.Vcvtps2ph(xlo, xlo, int8_t{4});
+             // Vcvtps2ph already zeroes the upper 64 bits of xlo.
+             as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
+           } else {
+@@ -2528,8 +2527,8 @@
+             as_.Sqrtps(xlo, xlo);
+             as_.Sqrtps(xhi, xhi);
+             // Narrow each back to 4 FP16 in the low 64 bits.
+-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
+-            as_.Vcvtps2ph(xhi, xhi, int8_t{0});
++            as_.Vcvtps2ph(xlo, xlo, int8_t{4});
++            as_.Vcvtps2ph(xhi, xhi, int8_t{4});
+             // Shift high result into the upper 64 bits and OR with low.
+             as_.Pslldq(xhi, int8_t{8});
+             as_.Por(xlo, xhi);
+@@ -3096,7 +3095,7 @@
+           // lanes into the low 64 bits, so the scalar result is at byte 0;
+           // shifting left then right by 14 bytes keeps those two bytes and
+           // zeroes the upper 112 bits of Hd.
+-          as_.Vcvtps2ph(xn, xn, int8_t{0});
++          as_.Vcvtps2ph(xn, xn, int8_t{4});
+           as_.Pslldq(xn, int8_t{14});
+           as_.Psrldq(xn, int8_t{14});
+         } else {
+@@ -3113,4 +3112,3 @@
+         return;
+     }
+   }
+-
+diff --git a/test_utils/include/berberis/test_utils/arm64_fp_rounding.h b/test_utils/include/berberis/test_utils/arm64_fp_rounding.h
+new file mode 100644
+index 00000000..3cc07089
+--- /dev/null
++++ b/test_utils/include/berberis/test_utils/arm64_fp_rounding.h
+@@ -0,0 +1,209 @@
++// Copyright (C) 2026 The Android Open Source Project
++// SPDX-License-Identifier: Apache-2.0
++
++#ifndef BERBERIS_TEST_UTILS_ARM64_FP_ROUNDING_H_
++#define BERBERIS_TEST_UTILS_ARM64_FP_ROUNDING_H_
++
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <initializer_list>
++#include <limits>
++#include <xmmintrin.h>
++
++#include "gtest/gtest.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++
++namespace berberis::fp_rounding_test {
++
++// Set rounding through a decoded guest MSR, exercising the FPCR -> MXCSR map.
++// Restore the full host environment even after an ASSERT aborts a test helper.
++class ScopedFpcr {
++ public:
++  explicit ScopedFpcr(ThreadState& state) : state_(state), saved_(_mm_getcsr()) {}
++  ~ScopedFpcr() { _mm_setcsr(saved_); }
++  void Set(unsigned mode) {
++    const uint32_t msr_fpcr_x0 = 0xd51b4400;
++    state_.cpu.x[0] = uint64_t{mode} << 22;
++    state_.cpu.insn_addr = ToGuestAddr(&msr_fpcr_x0);
++    InterpretInsn(&state_);
++    EXPECT_EQ(state_.cpu.cached_fpcr, mode << 22);
++  }
++ private:
++  ThreadState& state_;
++  unsigned saved_;
++};
++
++template <typename T>
++void SetLanes(ThreadState& state, unsigned reg, T value) {
++  for (unsigned offset = 0; offset < 16; offset += sizeof(T)) {
++    memcpy(reinterpret_cast<char*>(&state.cpu.v[reg]) + offset, &value, sizeof(T));
++  }
++}
++
++template <typename T>
++void ExpectLanes(ThreadState& state, T value, unsigned lanes) {
++  // Compare bits, including signed zero. Also check scalar and .4H upper clearing.
++  __uint128_t expected = 0;
++  for (unsigned lane = 0; lane < lanes; ++lane) {
++    memcpy(reinterpret_cast<char*>(&expected) + lane * sizeof(T), &value, sizeof(T));
++  }
++  EXPECT_EQ(static_cast<uint64_t>(state.cpu.v[0]), static_cast<uint64_t>(expected));
++  EXPECT_EQ(static_cast<uint64_t>(state.cpu.v[0] >> 64), static_cast<uint64_t>(expected >> 64));
++}
++
++// Literal expected binary16 encodings, in ARM RMode order: nearest, up, down,
++// zero. They are independent of both the interpreter helper and host F16C.
++template <typename Run>
++void HalfConversions(ThreadState& state, Run run) {
++  ScopedFpcr fpcr(state);
++  struct Case { double input; uint16_t expected[4]; bool double_only = false; };
++  const Case cases[] = {
++      {0.0, {0, 0, 0, 0}},
++      {1.0, {0x3c00, 0x3c00, 0x3c00, 0x3c00}},
++      {0x1.003p0, {0x3c01, 0x3c01, 0x3c00, 0x3c00}},
++      {0x1.002p0, {0x3c00, 0x3c01, 0x3c00, 0x3c00}},
++      {0x1.006p0, {0x3c02, 0x3c02, 0x3c01, 0x3c01}},
++      {0x1p-24, {1, 1, 1, 1}},
++      {0x1p-25, {0, 1, 0, 0}},
++      {0x1.001p-25, {1, 1, 0, 0}},
++      {0x1.ffcp-15, {0x400, 0x400, 0x3ff, 0x3ff}},
++      {65504.0, {0x7bff, 0x7bff, 0x7bff, 0x7bff}},
++      {65520.0, {0x7c00, 0x7c00, 0x7bff, 0x7bff}},
++      {0x1p32, {0x7c00, 0x7c00, 0x7bff, 0x7bff}},
++      {0x1p-149, {0, 1, 0, 0}},
++      {std::numeric_limits<double>::infinity(), {0x7c00, 0x7c00, 0x7c00, 0x7c00}},
++      {std::numeric_limits<double>::quiet_NaN(), {0x7e00, 0x7e00, 0x7e00, 0x7e00}},
++      // Adjacent FP64 values around FP16 midpoints collapse to an FP32 tie.
++      {0x1.0020000000001p0, {0x3c01, 0x3c01, 0x3c00, 0x3c00}, true},
++      {0x1.005ffffffffffp0, {0x3c01, 0x3c02, 0x3c01, 0x3c01}, true},
++      {0x1p-1074, {0, 1, 0, 0}, true},
++  };
++  for (unsigned mode = 0; mode < 4; ++mode) {
++    for (bool negative : {false, true}) {
++      for (const auto& c : cases) {
++        unsigned magnitude_mode = negative && (mode == 1 || mode == 2) ? 3 - mode : mode;
++        uint16_t expected = c.expected[magnitude_mode] | (negative ? 0x8000 : 0);
++        double value = negative ? -c.input : c.input;
++        for (bool is_double : {false, true}) {
++          if (c.double_only && !is_double) continue;
++          SCOPED_TRACE(::testing::Message() << "mode=" << mode << " input=" << value
++                                           << " double=" << is_double);
++          fpcr.Set(mode);
++          state.cpu.v[0] = ~__uint128_t{0};
++          if (is_double) SetLanes(state, 1, value);
++          else SetLanes(state, 1, static_cast<float>(value));
++          // FCVT H0,S1 / FCVT H0,D1. The second must use interpreter fallback.
++          ASSERT_TRUE(run(is_double ? 0x1e63c020 : 0x1e23c020, is_double));
++          ExpectLanes(state, expected, 1);
++          if (!is_double) {
++            // FCVTN V0.4H,V1.4S, and FCVTN2 preserving the destination low half.
++            state.cpu.v[0] = ~__uint128_t{0};
++            ASSERT_TRUE(run(0x0e216820, false));
++            ExpectLanes(state, expected, 4);
++            ASSERT_TRUE(run(0x4e216820, false));
++            ExpectLanes(state, expected, 8);
++          }
++        }
++      }
++    }
++  }
++}
++
++template <typename Run>
++void Frint(ThreadState& state, Run run) {
++  ScopedFpcr fpcr(state);
++  struct Case { double input; double nearest; double directed[4]; };
++  const Case cases[] = {
++      {2.75, 3, {3, 3, 2, 2}}, {-2.75, -3, {-3, -2, -3, -2}},
++      {2.5, 2, {2, 3, 2, 2}}, {-2.5, -2, {-2, -2, -3, -2}},
++      {3.5, 4, {4, 4, 3, 3}}, {-3.5, -4, {-4, -3, -4, -3}},
++      {-0.25, -0.0, {-0.0, -0.0, -1, -0.0}},
++      {-0.0, -0.0, {-0.0, -0.0, -0.0, -0.0}},
++      {0.0, 0.0, {0, 0, 0, 0}},
++  };
++  for (unsigned mode = 0; mode < 4; ++mode) {
++    for (const auto& c : cases) {
++      for (unsigned opcode : {8, 14, 15}) {  // FRINTN / X / I
++        for (unsigned type : {0, 1, 3}) {  // S / D / H
++          SCOPED_TRACE(::testing::Message() << "mode=" << mode << " input=" << c.input
++                                           << " opcode=" << opcode << " type=" << type);
++          fpcr.Set(mode);
++          double expected = opcode == 8 ? c.nearest : c.directed[mode];
++          if (type == 1) SetLanes(state, 1, c.input);
++          else if (type == 0) SetLanes(state, 1, static_cast<float>(c.input));
++          else {
++            // All these test inputs are exactly representable in FP16. Use
++            // the separately tested guest conversion to prepare H1.
++            SetLanes(state, 1, static_cast<float>(c.input));
++            const uint32_t convert = 0x1e23c021;  // FCVT H1,S1
++            state.cpu.insn_addr = ToGuestAddr(&convert);
++            InterpretInsn(&state);
++            SetLanes(state, 1, static_cast<uint16_t>(state.cpu.v[1]));
++          }
++          uint16_t half_expected = 0;
++          if (type == 3) {
++            unsigned magnitude = static_cast<unsigned>(std::fabs(expected));
++            const uint16_t integers[] = {0, 0x3c00, 0x4000, 0x4200, 0x4400};
++            half_expected = integers[magnitude] | (std::signbit(expected) ? 0x8000 : 0);
++          }
++          state.cpu.v[0] = ~__uint128_t{0};
++          ASSERT_TRUE(run(0x1e204020 | (type << 22) | (opcode << 15), false));
++          if (type == 1) ExpectLanes(state, expected, 1);
++          else if (type == 0) ExpectLanes(state, static_cast<float>(expected), 1);
++          else ExpectLanes(state, half_expected, 1);
++
++          // Vector N / X / I encodings, both 64- and 128-bit vectors.
++          uint32_t vector = opcode == 8 ? 0x0e218820 : opcode == 14 ? 0x2e219820 : 0x2ea19820;
++          if (type == 1) vector |= 1u << 22;
++          if (type == 3) vector ^= 0x00580000;  // FP16 two-register-misc namespace
++          for (bool q : {false, true}) {
++            if (type == 1 && !q) continue;
++            ASSERT_TRUE(run(vector | (q ? 1u << 30 : 0), false));
++            if (type == 1) ExpectLanes(state, expected, 2);
++            else if (type == 0) ExpectLanes(state, static_cast<float>(expected), q ? 4 : 2);
++            else ExpectLanes(state, half_expected, q ? 8 : 4);
++          }
++        }
++      }
++    }
++  }
++}
++
++template <typename Run>
++void HalfArithmetic(ThreadState& state, Run run) {
++  ScopedFpcr fpcr(state);
++  struct Case { unsigned scalar_op; uint32_t vector; uint16_t a, b, expected[4]; };
++  const Case cases[] = {
++      {2, 0x0e421420, 0x3c00, 0x1200, {0x3c01, 0x3c01, 0x3c00, 0x3c00}}, // add 3/4096
++      {2, 0x0e421420, 0x3c00, 0x0c00, {0x3c00, 0x3c01, 0x3c00, 0x3c00}}, // add 1/4096
++      {3, 0x0ec21420, 0x3c00, 0x8c00, {0x3c00, 0x3c01, 0x3c00, 0x3c00}}, // subtract -1/4096
++      {0, 0x2e421c20, 0x3c01, 0x3c01, {0x3c02, 0x3c03, 0x3c02, 0x3c02}}, // multiply
++      {1, 0x2e423c20, 0x3c00, 0x4200, {0x3555, 0x3556, 0x3555, 0x3555}}, // divide by 3
++      {2, 0x0e421420, 0x7bff, 0x4c00, {0x7c00, 0x7c00, 0x7bff, 0x7bff}}, // overflow midpoint
++      {0, 0x2e421c20, 0x0001, 0x3800, {0x0000, 0x0001, 0x0000, 0x0000}}, // underflow midpoint
++  };
++  for (unsigned mode = 0; mode < 4; ++mode) {
++    for (const auto& c : cases) {
++      for (bool negative : {false, true}) {
++        SCOPED_TRACE(::testing::Message() << "mode=" << mode << " op=" << c.scalar_op
++                                         << " negative=" << negative << " a=" << c.a);
++        fpcr.Set(mode);
++        unsigned magnitude_mode = negative && (mode == 1 || mode == 2) ? 3 - mode : mode;
++        uint16_t expected = c.expected[magnitude_mode] | (negative ? 0x8000 : 0);
++        SetLanes(state, 1, static_cast<uint16_t>(c.a ^ (negative ? 0x8000 : 0)));
++        SetLanes(state, 2, static_cast<uint16_t>(c.b ^ (negative && c.scalar_op >= 2 ? 0x8000 : 0)));
++        ASSERT_TRUE(run(0x1ee20820 | (c.scalar_op << 12), false));
++        ExpectLanes(state, expected, 1);
++        for (bool q : {false, true}) {
++          ASSERT_TRUE(run(c.vector | (q ? 1u << 30 : 0), false));
++          ExpectLanes(state, expected, q ? 8 : 4);
++        }
++      }
++    }
++  }
++}
++
++}  // namespace berberis::fp_rounding_test
++#endif  // BERBERIS_TEST_UTILS_ARM64_FP_ROUNDING_H_
+-- 
+2.56.0.windows.4
+
