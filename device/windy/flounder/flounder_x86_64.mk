@@ -59,3 +59,27 @@ else
   $(info [flounder] frameworks/libs/binary_translation not synced: Digitalis \
     is skipped; run scripts/sync.sh (docs/DIGITALIS.md) and re-build)
 endif
+
+# ---------------------------------------------------------------------------
+# AOSP 17 artifact path requirements (generic_system.mk enforces /system)
+#
+# Digitalis installs its native-bridge artifacts and system properties on the
+# system partition.  Cuttlefish's phone product runs with
+# PRODUCT_ENFORCE_ARTIFACT_PATH_REQUIREMENTS := relaxed, which still rejects
+# device-provided files/properties inside generic_system's system/ requirement.
+# Allow the Digitalis extras explicitly here instead of relaxing enforcement.
+# ---------------------------------------------------------------------------
+PRODUCT_ARTIFACT_PATH_REQUIREMENT_ALLOWED_LIST += \
+    system/lib/libberberis_exec_region.so \
+    system/lib/libblasV8.so \
+    system/lib64/libblasV8.so \
+    system/bin/arm/% \
+    system/lib/arm/% \
+    system/lib64/arm64/% \
+    system/lib/libclcore_neon.bc
+
+PRODUCT_ARTIFACT_PATH_REQUIREMENT_SYSPROP_ALLOWED_LIST += \
+    ro.berberis.flags \
+    ro.dalvik.vm.isa.arm64 \
+    ro.dalvik.vm.native.bridge \
+    ro.enable.native.bridge.exec

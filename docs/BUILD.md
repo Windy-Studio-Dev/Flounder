@@ -81,6 +81,29 @@ AOSP_MANIFEST=https://github.com/<mirror>/platform/manifest AOSP_BRANCH=android1
 3. 产物里没有 `com.google.android.gms` / `libndk_translation` / `libhoudini.so`。
 4. 记录 AOSP 与 Digitalis 的实际 sha（发布说明里写）。
 
+## 编译缓存（ccache）与后续增量
+
+`scripts/build.sh` 默认启用 ccache（`USE_CCACHE=0` 可关）：
+
+- Soong 通过 `CC_WRAPPER` 包装 clang/clang++，Make 老模块通过 `CCACHE_EXEC` + `USE_CCACHE`；
+  缓存目录 `CCACHE_DIR` 默认是 `$FLOUNDER_SRC/../ccache`（上限 50G）。
+- 手动 `m` 时等价环境变量：
+  `CCACHE_DIR=... CCACHE_EXEC=/usr/bin/ccache USE_CCACHE=1 CC_WRAPPER=/usr/bin/ccache
+  CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=time_macros,include_file_mtime,file_macro
+  CCACHE_BASEDIR=/ CCACHE_CPP2=true`。
+- 首次全量是 miss（只是填缓存），删 `out/`、切分支再切回、换 release 配置时命中才明显；
+  日常改一个文件靠 `out/` 增量（ninja/siso 跳过未变动作）。
+- 只改 C/C++/Java 源码不会触发 Soong 全树重分析；改 `Android.bp`/产品 `.mk` 会（约 15–20 分钟、40GB+ 内存）。
+
+日常最快流程：
+
+```bash
+source build/envsetup.sh && lunch flounder_x86_64-trunk_staging-userdebug
+m nothing -j24            # 只验证 bp/mk 改动
+m libberberis_arm64 -j24  # 只编改动的模块
+m systemimage -j24        # 只打包镜像
+```
+
 ## 已知坑
 
 - AOSP 17 的 `repo` 需要较新的 git-repo；老 repo 脚本会报分支/提交错误。
@@ -89,3 +112,7 @@ AOSP_MANIFEST=https://github.com/<mirror>/platform/manifest AOSP_BRANCH=android1
 - `ulimit -n` 默认 1024 会让 soong/ninja 报 `too many open files`，先 `ulimit -n 65536`。
 - 并行度太高会 OOM（`signal: killed`），用 `JOBS=24 ./scripts/build.sh` 降下来。
 - `android.googlesource.com` 的 429 限流是偶发的，repo 会自动重试；持续失败再降并发或换镜像。
+- AOSP 17 的 `generic_system.mk` 用 `require-artifacts-in-path` 限制 `/system`，`relaxed` 只放宽
+  未使用白名单检查：native bridge（Digitalis）的 `/system/lib/arm`、`/system/lib64/arm64` 等
+  以及 system 属性必须列入 `flounder_x86_64.mk` 的 `PRODUCT_ARTIFACT_PATH_REQUIREMENT_ALLOWED_LIST`
+  / `..._SYSPROP_ALLOWED_LIST`，否则 soong/kati 会报 artifact path requirement 错误。
